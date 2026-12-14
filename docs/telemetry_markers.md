@@ -78,6 +78,7 @@ incidents behind the design.
 | `TRANSIENT_NETWORK_SKIP` | `cli.py:_skip_run_for_transient_network` | A run skipped (exit 0) because DNS, connect or a timeout failed in the identity preflight or the question fetch. |
 | `FREE_ROSTER_SWAP` | `free_roster.py:check_free_roster` | Run-start WARNING: a configured `:free` slug is missing from OpenRouter's public model list and runs as a listed stand-in (or `none`). Alertable: the Kira scheduler shows AMBER. |
 | `FREE_ROSTER_CHECK` | `free_roster.py:check_free_roster` | Run-start: whether the free-roster check read the model list (`ok`) or kept the configured roster (`unavailable`, `implausible`). |
+| `FREE_SUPPORT_RETRY` | `fallback_openrouter.py:FreeSupportLlm.invoke` | A free support model answered 429; the call was retried once on the next listed free model of its kind. |
 | `RESEARCH_PRIMARY` | `research/orchestrator.py:_log_primary_outcome` | Per question: the primary research provider's status (and `fallback=<vendor>` when one answered in its place). A run whose `ok` or `inactive` lines are not a strict majority is "research down" or "research thin" (AMBER on Kira). |
 | `RESEARCH_PROVIDER` | `research/gdelt.py:gdelt_headlines` | Per question GDELT ran for: its outcome, article and request counts, timespan and latency. Never blocks a forecast. |
 | `RESEARCH_FALLBACK_SKIPPED` | `research/orchestrator.py:_attempt_research_fallback` | Per question: AskNews failed, GDELT found nothing, and the paid fallback was skipped because the free tier (zero-credit posture) is on. |
@@ -1190,9 +1191,20 @@ on 2026-10-20) and the bot published on one model for eight weeks.
 The run-start check's outcome: `status=ok listed=<ids on the list> checked=<slugs checked> swaps=<n>`, or
 `status=unavailable error=<class>` when the list could not be read (any exception, or `TimeoutError` past
 `FREE_ROSTER_LIST_WALL_S`), or `status=implausible listed=<n> checked=<n> swaps=0` when the list read but
-is too short to be OpenRouter's or carries none of the configured slugs. In both cases the configured
+is too short to be OpenRouter's, or carries neither a configured slug nor `FREE_ROSTER_MIN_FREE_IDS` (5)
+`:free` ids. In both cases the configured
 roster runs unchanged and the scheduler keeps its last known swaps. Not emitted at all on a funded run (no free
 role, no list read).
+
+### FREE_SUPPORT_RETRY
+
+`FREE_SUPPORT_RETRY: role=<role> from=<slug> to=<slug> reason=429`, a WARNING from
+`fallback_openrouter.FreeSupportLlm.invoke` when a free support model answered 429 and the call was
+retried once on the next listed free model of its kind (docs/constants.md "support_model_route"). One
+line per retry; the stand-in's own outcome is what the role sees. Not alertable: a free model being
+rate-limited upstream is routine, and a stand-in that also fails shows up as the role's own fail-soft
+line. Added 2026-12-14, when `gemma-4-31b-it:free` answered 429 on most market-query-author, ranker and
+financial-classifier calls.
 
 ### RESEARCH_PRIMARY
 

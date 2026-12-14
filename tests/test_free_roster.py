@@ -14,19 +14,22 @@ from collections.abc import Iterator
 
 import httpx
 import pytest
-from forecasting_tools import GeneralLlm
 
 from metaculus_bot import free_roster, llm_configs
 from metaculus_bot.constants import (
     FORECASTER_FREE_TIER_ENABLED_ENV,
+    FREE_ROSTER_MIN_FREE_IDS,
     FREE_ROSTER_MIN_LISTED_IDS,
+    FREE_TIER_STRUCTURED_SUPPORT_MODEL,
+    FREE_TIER_STRUCTURED_SUPPORT_MODEL_FALLBACKS,
     FREE_TIER_SUPPORT_MODEL,
     FREE_TIER_SUPPORT_MODEL_FALLBACKS,
     OPENROUTER_MODELS_URL,
     SUPPORT_MODEL_ROUTE_ENV,
 )
-from metaculus_bot.fallback_openrouter import build_llm_with_openrouter_fallback
-from metaculus_bot.free_roster import FreeRole, check_free_roster, plan_swaps, resolve_free_slug
+from metaculus_bot.fallback_openrouter import FallbackOpenRouterLlm, FreeSupportLlm, build_llm_with_openrouter_fallback
+from metaculus_bot.free_roster import FreeRole, check_free_roster, next_listed_free, plan_swaps, resolve_free_slug
+from metaculus_bot.research import page_digest
 
 _CONFIGURED = [model for model, _ in llm_configs._FREE_TIER_FORECASTER_SLOTS]
 _FALLBACKS = list(llm_configs._FREE_TIER_FORECASTER_FALLBACKS)
@@ -104,7 +107,10 @@ class TestCheckFreeRoster:
         with caplog.at_level(logging.INFO, logger="metaculus_bot.free_roster"):
             swaps = check_free_roster([role], fetch=lambda: _listed("openrouter/a/keep:free", "openrouter/b/live:free"))
         assert [s.replacement for s in swaps] == ["openrouter/b/live:free"]
-        assert resolve_free_slug("openrouter/a/dead:free") == "openrouter/b/live:free"
+        assert resolve_free_slug("openrouter/a/dead:free", role="forecaster") == "openrouter/b/live:free"
+        assert resolve_free_slug("openrouter/a/dead:free", role="support") == "openrouter/a/dead:free", (
+            "a swap heals the role that checked it, not another role on the same slug"
+        )
         warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
         assert warnings == [
             "FREE_ROSTER_SWAP: role=forecaster configured=openrouter/a/dead:free replacement=openrouter/b/live:free"
@@ -123,7 +129,7 @@ class TestCheckFreeRoster:
         role = FreeRole("forecaster", ["openrouter/a/x:free"], ["openrouter/b/y:free"])
         with caplog.at_level(logging.WARNING, logger="metaculus_bot.free_roster"):
             assert check_free_roster([role], fetch=fetch) == []
-        assert resolve_free_slug("openrouter/a/x:free") == "openrouter/a/x:free"
+        assert resolve_free_slug("openrouter/a/x:free", role="forecaster") == "openrouter/a/x:free"
         assert [r.getMessage() for r in caplog.records] == [
             f"FREE_ROSTER_CHECK: status=unavailable error={type(error).__name__}"
         ]
@@ -153,6 +159,10 @@ class TestCheckFreeRoster:
             (frozenset({"z-ai/glm-5.3:free", "nvidia/nemotron-3.5-lightning:free"}), "too short to be OpenRouter's"),
             (_FILLER | {"nvidia/nemotron-3.5-lightning:free"}, "long, but carries none of the configured slugs"),
             (
+                _FILLER | {f"vendor/free-{i}:free" for i in range(FREE_ROSTER_MIN_FREE_IDS - 1)},
+                "long, none of ours, and one free id short of the free floor",
+            ),
+            (
                 frozenset(sorted(_FILLER)[: FREE_ROSTER_MIN_LISTED_IDS - 1])
                 | {_CONFIGURED[0].removeprefix("openrouter/")},
                 "exactly the floor, configured slug and all: not more than it",
@@ -166,7 +176,7 @@ class TestCheckFreeRoster:
         roles = [FreeRole("forecaster", _CONFIGURED, _FALLBACKS)]
         with caplog.at_level(logging.WARNING, logger="metaculus_bot.free_roster"):
             assert check_free_roster(roles, fetch=lambda: listed) == [], why
-        assert all(resolve_free_slug(slug) == slug for slug in _CONFIGURED)
+        assert all(resolve_free_slug(slug, role="forecaster") == slug for slug in _CONFIGURED)
         (message,) = [r.getMessage() for r in caplog.records]
         assert message == f"FREE_ROSTER_CHECK: status=implausible listed={len(listed)} checked=3 swaps=0"
 
@@ -175,6 +185,16 @@ class TestCheckFreeRoster:
         assert len(listed) == FREE_ROSTER_MIN_LISTED_IDS + 1
         roles = [FreeRole("forecaster", _CONFIGURED[:2], _FALLBACKS)]
         assert [s.configured for s in check_free_roster(roles, fetch=lambda: listed)] == [_CONFIGURED[1]]
+
+    def test_a_long_list_with_enough_free_ids_heals_even_when_every_configured_slug_is_gone(self) -> None:
+        """All configured slugs delisted at once is exactly when healing matters: the guard must not freeze it."""
+        others = [f"openrouter/vendor/free-{i}:free" for i in range(FREE_ROSTER_MIN_FREE_IDS - len(_FALLBACKS))]
+        listed = _listed(*_FALLBACKS, *others)
+        assert sum(1 for model_id in listed if model_id.endswith(":free")) == FREE_ROSTER_MIN_FREE_IDS
+        roles = [FreeRole("forecaster", _CONFIGURED, _FALLBACKS)]
+        swaps = check_free_roster(roles, fetch=lambda: listed)
+        assert [s.configured for s in swaps] == _CONFIGURED
+        assert [resolve_free_slug(slug, role="forecaster") for slug in _CONFIGURED[:2]] == _FALLBACKS
 
     def test_a_funded_run_reads_no_list(self) -> None:
         def fetch() -> frozenset[str]:
@@ -216,6 +236,8 @@ class TestWiredIntoTheBuilders:
         assert list(roles["forecaster"].configured) == _CONFIGURED
         assert list(roles["forecaster"].fallbacks) == _FALLBACKS
         assert list(roles["support"].configured) == [FREE_TIER_SUPPORT_MODEL]
+        assert list(roles["structured_support"].configured) == [FREE_TIER_STRUCTURED_SUPPORT_MODEL]
+        assert list(roles["structured_support"].fallbacks) == list(FREE_TIER_STRUCTURED_SUPPORT_MODEL_FALLBACKS)
 
     def test_a_paid_run_has_no_free_role(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv(FORECASTER_FREE_TIER_ENABLED_ENV, "false")
@@ -239,5 +261,56 @@ class TestWiredIntoTheBuilders:
         assert run_llms["parser"].model == stand_in
         assert run_llms["summarizer"].model == stand_in
         ranker = build_llm_with_openrouter_fallback("openrouter/openai/gpt-6-luna", role="market_ranker")
-        assert type(ranker) is GeneralLlm
+        assert isinstance(ranker, FreeSupportLlm)
+        assert not isinstance(ranker, FallbackOpenRouterLlm)
         assert ranker.model == stand_in
+
+    def test_the_page_digest_runs_on_the_structured_model_and_heals_with_it(
+        self, free_mode: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The digest's strict schema 404s on every gemma endpoint (2026-12-14): it must not run there."""
+        # conftest stubs the digest's builder offline; this test reads the real one it builds with.
+        monkeypatch.setattr(page_digest, "build_llm_with_openrouter_fallback", build_llm_with_openrouter_fallback)
+        assert page_digest._build_extractor().model == FREE_TIER_STRUCTURED_SUPPORT_MODEL
+        dead = FREE_TIER_STRUCTURED_SUPPORT_MODEL.removeprefix("openrouter/")
+        listed = _listed(*_CONFIGURED, FREE_TIER_SUPPORT_MODEL, *FREE_TIER_STRUCTURED_SUPPORT_MODEL_FALLBACKS) - {dead}
+        swaps = check_free_roster(llm_configs.free_roster_roles(), fetch=lambda: listed)
+        stand_in = FREE_TIER_STRUCTURED_SUPPORT_MODEL_FALLBACKS[0]
+        assert ("structured_support", stand_in) in {(s.role, s.replacement) for s in swaps}
+        extractor = page_digest._build_extractor()
+        assert extractor.model == stand_in
+        assert isinstance(extractor, FreeSupportLlm)
+        assert extractor.alternate_model == FREE_TIER_STRUCTURED_SUPPORT_MODEL_FALLBACKS[1]
+
+    def test_a_schema_role_never_falls_to_a_plain_support_model(self, free_mode: None) -> None:
+        schema = {"type": "json_schema", "json_schema": {"name": "x", "strict": True, "schema": {}}}
+        analyzer = build_llm_with_openrouter_fallback(
+            "openrouter/openai/gpt-6-sol", role="gap_fill_analyzer", response_format=schema
+        )
+        plain = build_llm_with_openrouter_fallback("openrouter/openai/gpt-6-luna", role="market_ranker")
+        assert analyzer.model == FREE_TIER_STRUCTURED_SUPPORT_MODEL
+        assert isinstance(analyzer, FreeSupportLlm)
+        assert analyzer.alternate_model in FREE_TIER_STRUCTURED_SUPPORT_MODEL_FALLBACKS
+        assert plain.model == FREE_TIER_SUPPORT_MODEL
+        assert isinstance(plain, FreeSupportLlm)
+        assert plain.alternate_model == FREE_TIER_SUPPORT_MODEL_FALLBACKS[0]
+
+
+class TestNextListedFree:
+    def test_before_any_list_read_the_first_other_fallback_is_taken(self) -> None:
+        assert next_listed_free("openrouter/a/x:free", ["openrouter/a/x:free", "openrouter/b/y:free"]) == (
+            "openrouter/b/y:free"
+        )
+
+    def test_the_slug_in_use_is_never_its_own_stand_in(self) -> None:
+        assert next_listed_free("openrouter/a/x:free", ["openrouter/a/x:free"]) is None
+
+    def test_after_a_read_a_delisted_fallback_is_skipped(self) -> None:
+        role = FreeRole("support", ["openrouter/a/x:free"], ["openrouter/b/gone:free", "openrouter/c/live:free"])
+        check_free_roster([role], fetch=lambda: _listed("openrouter/a/x:free", "openrouter/c/live:free"))
+        assert next_listed_free("openrouter/a/x:free", role.fallbacks) == "openrouter/c/live:free"
+
+    def test_nothing_listed_is_none(self) -> None:
+        role = FreeRole("support", ["openrouter/a/x:free"], ["openrouter/b/gone:free"])
+        check_free_roster([role], fetch=lambda: _listed("openrouter/a/x:free"))
+        assert next_listed_free("openrouter/a/x:free", role.fallbacks) is None

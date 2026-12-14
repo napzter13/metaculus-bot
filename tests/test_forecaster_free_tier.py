@@ -11,7 +11,6 @@ assertions prove the ``:free`` slugs stay off the donated key even when it is av
 from __future__ import annotations
 
 import pytest
-from forecasting_tools import GeneralLlm
 
 from metaculus_bot import llm_configs
 from metaculus_bot.constants import (
@@ -82,4 +81,5 @@ def test_free_tier_parser_is_a_plain_llm_even_though_google_is_a_donated_provide
     monkeypatch.setenv(FORECASTER_FREE_TIER_ENABLED_ENV, "true")
     parser = llm_configs._build_parser_llm()
     assert parser.model == "openrouter/google/gemma-4-31b-it:free"
-    assert type(parser) is GeneralLlm
+    assert not isinstance(parser, FallbackOpenRouterLlm)
+    assert parser.model.endswith(":free")

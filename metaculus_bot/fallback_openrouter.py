@@ -10,7 +10,10 @@ from forecasting_tools import GeneralLlm
 from metaculus_bot.constants import (
     CREDIT_ALERT_RESUME_DATE,
     FREE_ROUTABLE_SUPPORT_ROLES,
+    FREE_TIER_STRUCTURED_SUPPORT_MODEL,
+    FREE_TIER_STRUCTURED_SUPPORT_MODEL_FALLBACKS,
     FREE_TIER_SUPPORT_MODEL,
+    FREE_TIER_SUPPORT_MODEL_FALLBACKS,
     OAI_ANTH_OPENROUTER_KEY_ENV,
     OPENROUTER_API_KEY_ENV,
     SUPPORT_ROUTE_FREE,
@@ -28,7 +31,7 @@ from metaculus_bot.credit_telemetry import (
     llm_call_metadata,
     plain_llm_key_alias,
 )
-from metaculus_bot.free_roster import resolve_free_slug
+from metaculus_bot.free_roster import next_listed_free, resolve_free_slug
 from metaculus_bot.llm_retry import llm_status_code
 
 logger: logging.Logger = logging.getLogger(__name__)
@@ -475,22 +478,90 @@ class FallbackOpenRouterLlm(GeneralLlm):
 _FREE_SUPPORT_DROPPED_KWARGS: tuple[str, ...] = ("reasoning", "reasoning_effort", "verbosity")
 
 
-def _build_free_support_llm(role: str, **kwargs: Any) -> GeneralLlm:
-    """A text-only support role on ``FREE_TIER_SUPPORT_MODEL`` under ``SUPPORT_MODEL_ROUTE=free``.
+# The free-roster role each kind of free support model is checked and healed under (free_roster).
+FREE_SUPPORT_ROSTER_ROLE = "support"
+FREE_STRUCTURED_SUPPORT_ROSTER_ROLE = "structured_support"
 
-    A PLAIN ``GeneralLlm`` on the personal key: the slug is Google-served, so the donated-key wrapper
-    would claim it, and a ``:free`` variant answers 404 "no allowed providers" there. The role's
-    timeout, retry count and structured-output schema are kept, so every existing wall and fail-soft
-    path applies unchanged. Only the effort knobs are dropped.
+
+def _is_rate_limited(exc: BaseException) -> bool:
+    return isinstance(exc, litellm.exceptions.RateLimitError) or llm_status_code(exc) == 429
+
+
+class FreeSupportLlm(GeneralLlm):
+    """A free support model that, on a 429 from upstream, retries ONCE on the next listed free model of its kind.
+
+    ``gemma-4-31b-it:free`` answers "temporarily rate-limited upstream" on most calls (2026-12-14: market
+    query author, ranker, financial classifier); retrying the same model, as the roles' own transient
+    retry does, meets the same limit. The stand-in comes from the same kind's fallback list
+    (``next_listed_free``), so a strict-schema role only ever falls to a model that honours the schema.
+    Any other failure propagates unchanged, into each role's existing fail-soft path. Every completion is
+    booked to the model that answered, on the personal key, as before. Free only: both slugs are ``:free``.
+    """
+
+    def __init__(self, *, model: str, role: str, alternate: str | None, **kwargs: Any) -> None:
+        super().__init__(model=model, metadata=llm_call_metadata(role, plain_llm_key_alias(model)), **kwargs)
+        self._role = role
+        self._alternate_llm: GeneralLlm | None = (
+            GeneralLlm(model=alternate, metadata=llm_call_metadata(role, plain_llm_key_alias(alternate)), **kwargs)
+            if alternate is not None
+            else None
+        )
+
+    @property
+    def alternate_model(self) -> str | None:
+        return self._alternate_llm.model if self._alternate_llm is not None else None
+
+    async def invoke(self, prompt: Any, system_prompt: str | None = None) -> str:  # type: ignore[override]
+        try:
+            return await super().invoke(prompt, system_prompt)
+        except Exception as exc:
+            if self._alternate_llm is None or not _is_rate_limited(exc):
+                raise
+            # ASYNC120: the 429 is the reason for the retry; the stand-in's own outcome is what the role sees.
+            logger.warning(
+                "FREE_SUPPORT_RETRY: role=%s from=%s to=%s reason=429",
+                self._role,
+                self.model,
+                self._alternate_llm.model,
+            )
+            return await self._alternate_llm.invoke(prompt, system_prompt)
+
+
+def build_free_support_llm(role: str, *, structured: bool, **kwargs: Any) -> FreeSupportLlm:
+    """The free model for a support role, with its 429 stand-in: the structured kind or the plain kind.
+
+    ``structured`` is a role that demands a strict JSON schema; it runs on
+    ``FREE_TIER_STRUCTURED_SUPPORT_MODEL`` because no endpoint of the plain support model supports
+    structured outputs (OpenRouter answers 404 "No endpoints found that can handle the requested
+    parameters"). Both kinds resolve a run-start swap first (free_roster).
+    """
+    if structured:
+        configured, fallbacks, roster_role = (
+            FREE_TIER_STRUCTURED_SUPPORT_MODEL,
+            FREE_TIER_STRUCTURED_SUPPORT_MODEL_FALLBACKS,
+            FREE_STRUCTURED_SUPPORT_ROSTER_ROLE,
+        )
+    else:
+        configured, fallbacks, roster_role = (
+            FREE_TIER_SUPPORT_MODEL,
+            FREE_TIER_SUPPORT_MODEL_FALLBACKS,
+            FREE_SUPPORT_ROSTER_ROLE,
+        )
+    model = resolve_free_slug(configured, role=roster_role)
+    return FreeSupportLlm(model=model, role=role, alternate=next_listed_free(model, fallbacks), **kwargs)
+
+
+def _build_free_support_llm(role: str, **kwargs: Any) -> GeneralLlm:
+    """A text-only support role on a free model under ``SUPPORT_MODEL_ROUTE=free``.
+
+    A PLAIN ``GeneralLlm`` subclass on the personal key: the slug may be Google-served, so the
+    donated-key wrapper would claim it, and a ``:free`` variant answers 404 "no allowed providers" there.
+    The role's timeout, retry count and structured-output schema are kept, so every existing wall and
+    fail-soft path applies unchanged. Only the effort knobs are dropped. A role that sends a
+    ``response_format`` (a strict schema) runs on the structured kind.
     """
     kept = {k: v for k, v in kwargs.items() if k not in _FREE_SUPPORT_DROPPED_KWARGS}
-    # The run-start list check may have swapped a delisted support slug (free_roster); identity otherwise.
-    model = resolve_free_slug(FREE_TIER_SUPPORT_MODEL)
-    return GeneralLlm(
-        model=model,
-        metadata=llm_call_metadata(role, plain_llm_key_alias(model)),
-        **kept,
-    )
+    return build_free_support_llm(role, structured=kept.get("response_format") is not None, **kept)
 
 
 def build_llm_with_openrouter_fallback(model: str, *, role: str | None = None, **kwargs: Any) -> GeneralLlm:

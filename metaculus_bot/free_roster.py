@@ -16,8 +16,11 @@ is kept (it fails on its own, as before) and the marker says ``replacement=none`
 
 A failed list read changes nothing: the configured roster runs exactly as it did before this module
 existed, and ``FREE_ROSTER_CHECK: status=unavailable`` says so. Nor does an implausible one (no more
-than ``FREE_ROSTER_MIN_LISTED_IDS`` ids, or none of the configured slugs on it):
-``status=implausible``, because a partial list would swap working slots for fallbacks known to be worse. A listed slug can still refuse every
+than ``FREE_ROSTER_MIN_LISTED_IDS`` ids, or neither a configured slug nor ``FREE_ROSTER_MIN_FREE_IDS``
+``:free`` ids on it): ``status=implausible``, because a partial list would swap working slots for
+fallbacks known to be worse, while a long list full of free ids still heals when every configured slug
+went at once. Swaps are kept per role (one slug can serve two roles), and the ids the check read are kept
+for ``next_listed_free``, the stand-in a 429 retries on (``fallback_openrouter.FreeSupportLlm``). A listed slug can still refuse every
 call (inkling:free answered 403 while listed, 2026-10-05); the list cannot see that, which is why the
 scheduler's survival streak exists beside this check.
 """
@@ -34,6 +37,7 @@ import httpx
 from metaculus_bot.constants import (
     FREE_ROSTER_LIST_TIMEOUT_S,
     FREE_ROSTER_LIST_WALL_S,
+    FREE_ROSTER_MIN_FREE_IDS,
     FREE_ROSTER_MIN_LISTED_IDS,
     OPENROUTER_MODELS_URL,
 )
@@ -43,7 +47,12 @@ logger = logging.getLogger(__name__)
 _OPENROUTER_PREFIX = "openrouter/"
 
 # configured slug -> the served slug it runs as in this process. Filled only by check_free_roster.
-_swaps: dict[str, str] = {}
+# (role, configured slug) -> the served slug it runs as in this process. Keyed by role too, because one slug
+# can serve two roles (muse-ember is a forecaster slot and the structured support model) and each role heals
+# from its own fallback list.
+_swaps: dict[tuple[str, str], str] = {}
+# The ids the last successful check read; None when no check read the list in this process.
+_served: frozenset[str] | None = None
 
 
 @dataclass(frozen=True)
@@ -108,9 +117,18 @@ def _within_wall_clock[T](fn: Callable[[], T], wall_s: float) -> T:
 
 
 def _implausible(roles: Sequence[FreeRole], served: frozenset[str]) -> bool:
-    """A list too short to be OpenRouter's, or one carrying none of the configured slugs."""
+    """A list too short to be OpenRouter's, or one carrying neither a configured slug nor a handful of free ids.
+
+    The second test alone would freeze the roster exactly when it most needs healing (every configured
+    slug delisted at once), so a long list with at least ``FREE_ROSTER_MIN_FREE_IDS`` ``:free`` ids is
+    trusted even when none of ours is on it.
+    """
+    if len(served) <= FREE_ROSTER_MIN_LISTED_IDS:
+        return True
     configured = [slug for role in roles for slug in role.configured]
-    return len(served) <= FREE_ROSTER_MIN_LISTED_IDS or not any(_listed_id(slug) in served for slug in configured)
+    if any(_listed_id(slug) in served for slug in configured):
+        return False
+    return sum(1 for model_id in served if model_id.endswith(":free")) < FREE_ROSTER_MIN_FREE_IDS
 
 
 def plan_swaps(role: FreeRole, served: frozenset[str]) -> list[FreeSlugSwap]:
@@ -130,14 +148,28 @@ def plan_swaps(role: FreeRole, served: frozenset[str]) -> list[FreeSlugSwap]:
     return swaps
 
 
-def resolve_free_slug(slug: str) -> str:
-    """The slug that runs for ``slug`` in this process: its swap if the run-start check made one."""
-    return _swaps.get(slug, slug)
+def resolve_free_slug(slug: str, *, role: str) -> str:
+    """The slug that runs for ``slug`` in ``role`` in this process: its swap if the run-start check made one."""
+    return _swaps.get((role, slug), slug)
+
+
+def next_listed_free(current: str, fallbacks: Sequence[str]) -> str | None:
+    """The first of ``fallbacks`` other than ``current`` that the last read list carries (any, unread).
+
+    The stand-in a 429 retries on (fallback_openrouter.FreeSupportLlm): a model OpenRouter delisted would
+    only turn one failure into another, so when the run-start check read the list it is consulted.
+    """
+    for slug in fallbacks:
+        if slug != current and (_served is None or _listed_id(slug) in _served):
+            return slug
+    return None
 
 
 def reset_free_roster_swaps() -> None:
-    """Forget every swap (tests; a process runs the check once)."""
+    """Forget every swap and the list read (tests; a process runs the check once)."""
+    global _served  # noqa: PLW0603  # module state the run-start check owns; reset for tests
     _swaps.clear()
+    _served = None
 
 
 def check_free_roster(
@@ -150,6 +182,7 @@ def check_free_roster(
     The configured roster stays in force on ANY failure to read the list, so this check can only
     ever replace a slug the list positively says is gone. No role (a funded run) reads nothing.
     """
+    global _served  # noqa: PLW0603  # module state this check owns: the list read, for next_listed_free
     if not roles:
         return []
     try:
@@ -165,6 +198,7 @@ def check_free_roster(
             sum(len(role.configured) for role in roles),
         )
         return []
+    _served = served
     swaps = [swap for role in roles for swap in plan_swaps(role, served)]
     for swap in swaps:
         logger.warning(
@@ -174,7 +208,7 @@ def check_free_roster(
             swap.replacement or "none",
         )
         if swap.replacement is not None:
-            _swaps[swap.configured] = swap.replacement
+            _swaps[(swap.role, swap.configured)] = swap.replacement
     logger.info(
         "FREE_ROSTER_CHECK: status=ok listed=%d checked=%d swaps=%d",
         len(served),

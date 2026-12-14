@@ -9,14 +9,20 @@ from typing import Any
 from forecasting_tools import GeneralLlm
 
 from metaculus_bot.constants import (
+    FREE_TIER_STRUCTURED_SUPPORT_MODEL,
+    FREE_TIER_STRUCTURED_SUPPORT_MODEL_FALLBACKS,
     FREE_TIER_SUPPORT_MODEL,
     FREE_TIER_SUPPORT_MODEL_FALLBACKS,
     SUPPORT_ROUTE_FREE,
     forecaster_free_tier_enabled,
     support_model_route,
 )
-from metaculus_bot.credit_telemetry import llm_call_metadata, plain_llm_key_alias
-from metaculus_bot.fallback_openrouter import build_llm_with_openrouter_fallback
+from metaculus_bot.fallback_openrouter import (
+    FREE_STRUCTURED_SUPPORT_ROSTER_ROLE,
+    FREE_SUPPORT_ROSTER_ROLE,
+    build_free_support_llm,
+    build_llm_with_openrouter_fallback,
+)
 from metaculus_bot.free_roster import FreeRole, resolve_free_slug
 
 __all__ = [
@@ -221,7 +227,10 @@ def _build_forecaster_llms() -> list[GeneralLlm]:
     check, and in every process that never runs it, ``resolve_free_slug`` is the identity.
     """
     if forecaster_free_tier_enabled():
-        return [_forecaster_slot(resolve_free_slug(model), **kwargs) for model, kwargs in _FREE_TIER_FORECASTER_SLOTS]
+        return [
+            _forecaster_slot(resolve_free_slug(model, role="forecaster"), **kwargs)
+            for model, kwargs in _FREE_TIER_FORECASTER_SLOTS
+        ]
     return [_forecaster_slot(model, **kwargs) for model, kwargs in _PAID_FORECASTER_SLOTS]
 
 
@@ -292,12 +301,8 @@ _FREE_TIER_PARSER_MODEL: str = "openrouter/google/gemma-4-31b-it:free"
 def _build_parser_llm() -> GeneralLlm:
     """The parser in effect: the free-tier model when its flag is set, else the paid Luna slot."""
     if forecaster_free_tier_enabled():
-        model = resolve_free_slug(_FREE_TIER_PARSER_MODEL)
-        return GeneralLlm(
-            model=model,
-            metadata=llm_call_metadata("parser", plain_llm_key_alias(model)),
-            **UTILITY_MODEL_CONFIG,
-        )
+        # The plain free support model (the parser shares its slug), with its 429 stand-in.
+        return build_free_support_llm("parser", structured=False, **UTILITY_MODEL_CONFIG)
     return build_llm_with_openrouter_fallback(
         "openrouter/openai/gpt-6-luna",
         role="parser",
@@ -468,7 +473,18 @@ def free_roster_roles() -> list[FreeRole]:
     if support_model_route() == SUPPORT_ROUTE_FREE and FREE_TIER_SUPPORT_MODEL not in support:
         support.append(FREE_TIER_SUPPORT_MODEL)
     if support:
-        roles.append(FreeRole(role="support", configured=support, fallbacks=FREE_TIER_SUPPORT_MODEL_FALLBACKS))
+        roles.append(
+            FreeRole(role=FREE_SUPPORT_ROSTER_ROLE, configured=support, fallbacks=FREE_TIER_SUPPORT_MODEL_FALLBACKS)
+        )
+    if support_model_route() == SUPPORT_ROUTE_FREE:
+        # The strict-schema roles (page digest, the parser's constrained path) run on their own free model.
+        roles.append(
+            FreeRole(
+                role=FREE_STRUCTURED_SUPPORT_ROSTER_ROLE,
+                configured=[FREE_TIER_STRUCTURED_SUPPORT_MODEL],
+                fallbacks=FREE_TIER_STRUCTURED_SUPPORT_MODEL_FALLBACKS,
+            )
+        )
     return roles
 
 

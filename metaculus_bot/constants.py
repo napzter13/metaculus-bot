@@ -302,15 +302,32 @@ FREE_TIER_SUPPORT_MODEL_FALLBACKS: tuple[str, ...] = (
     "openrouter/google/gemma-4-26b-a4b-it:free",
     "openrouter/z-ai/glm-5.3:free",
 )
+# Support roles that demand a strict JSON schema (response_format with provider.require_parameters: the
+# page digest, the parser's constrained path, the gap-fill analyzer) cannot run on FREE_TIER_SUPPORT_MODEL:
+# no gemma endpoint supports structured_outputs, so OpenRouter answers 404 "No endpoints found that can
+# handle the requested parameters" (live 2026-12-14, every PAGE_DIGEST call). They run on a free model that
+# does. Chosen by a live free call each on the real page-digest prompt, schema and 30 s wall (q47197):
+# muse-ember 13.3 s, 4 of 4 passages grounded; nemotron-3.5-super-vl and liquid/lfm-3-1.7b ran into the
+# wall; glm-5.3 answered 429. Receipt: docs/constants.md "Self-healing free roster".
+FREE_TIER_STRUCTURED_SUPPORT_MODEL: str = "openrouter/meta/muse-ember-1.1:free"
+# Only models whose listing carries structured_outputs: a stand-in without it would 404 the same way.
+FREE_TIER_STRUCTURED_SUPPORT_MODEL_FALLBACKS: tuple[str, ...] = (
+    "openrouter/nvidia/nemotron-3.5-super-vl:free",
+    "openrouter/z-ai/glm-5.3:free",
+)
 # OpenRouter's public model list: no key, no cost. The run-start free-roster check reads it.
 OPENROUTER_MODELS_URL: str = "https://openrouter.ai/api/v1/models"
 # httpx's per-operation timeout (connect, each read) for the list read.
 FREE_ROSTER_LIST_TIMEOUT_S: float = 10.0
 # The whole list read, DNS and a trickling body included: past it the configured roster runs unchanged.
 FREE_ROSTER_LIST_WALL_S: float = 20.0
-# A real list carries hundreds of ids (468 on 2026-12-14). Fewer than this, or none of the configured
-# slugs on it, is a partial or foreign answer, and swapping on it would trade working slots for worse ones.
+# A real list carries hundreds of ids (468 on 2026-12-14). Fewer than this, or one carrying neither a
+# configured slug nor FREE_ROSTER_MIN_FREE_IDS free ids, is a partial or foreign answer, and swapping on it
+# would trade working slots for worse ones.
 FREE_ROSTER_MIN_LISTED_IDS: int = 100
+# A list that carries none of the configured slugs is still OpenRouter's when it carries this many ``:free``
+# ids (13 on 2026-12-14): every configured slug delisted at once must heal, not freeze.
+FREE_ROSTER_MIN_FREE_IDS: int = 5
 # Text in, text out: none needs the model's own web search. Receipt: docs/constants.md "support_model_route".
 FREE_ROUTABLE_SUPPORT_ROLES: frozenset[str] = frozenset(
     {

@@ -225,7 +225,10 @@ included; any failure to read it, of whatever type, keeps the configured roster.
 Each configured free slug the list does not carry is replaced by the first entry of its role's ordered
 fallback list that IS listed and not already running: `_FREE_TIER_FORECASTER_FALLBACKS` in
 `llm_configs.py` for the forecasters, `FREE_TIER_SUPPORT_MODEL_FALLBACKS` here for the free parser and
-every free support role (one slug today, checked once as `support`). Each swap logs the alertable
+every plain free support role (one slug today, checked once as `support`), and
+`FREE_TIER_STRUCTURED_SUPPORT_MODEL_FALLBACKS` for the strict-schema roles (`structured_support`, see
+"support_model_route"). A swap is kept per role: muse-ember is both a forecaster slot and the structured
+support model, and each role heals from its own list. Each swap logs the alertable
 `FREE_ROSTER_SWAP` marker, which keeps the Kira status AMBER until the roster in code is fixed; with no
 listed fallback left the slot stays as configured and the marker says `replacement=none`. The run's
 forecasters, parser, summarizer and crux analyzer are rebuilt after the check
@@ -236,8 +239,10 @@ What it cannot do: a slug that is listed but refuses every call (inkling:free an
 2026-10-05) passes the check. The scheduler's survival streak (docs/KIRA-SETUP.md "Run quality") is
 what catches that. A list it cannot read changes nothing (`FREE_ROSTER_CHECK: status=unavailable`), nor
 does an implausible one (`status=implausible`): no more than `FREE_ROSTER_MIN_LISTED_IDS` (100) ids, or
-none of the configured slugs on it. A partial or foreign answer would otherwise swap working slots for
-fallbacks the probe found worse. A funded run, with neither free switch on, never reads the list.
+one carrying neither a configured slug nor `FREE_ROSTER_MIN_FREE_IDS` (5) `:free` ids (13 on 2026-12-14).
+A partial or foreign answer would otherwise swap working slots for fallbacks the probe found worse; the
+free-id count keeps the guard from freezing the roster exactly when every configured slug is delisted at
+once, which is when healing matters most. A funded run, with neither free switch on, never reads the list.
 
 ### support_model_route
 
@@ -248,8 +253,28 @@ summarizer, the parser, the gap-fill analyzer, the crux analyzer, both predictio
 the financial classifier and the page-digest extractor. The redirect sits at the one builder they
 all share, `fallback_openrouter.build_llm_with_openrouter_fallback`. It keeps each role's timeout,
 retry count and structured-output schema, so every wall and fail-soft path applies unchanged, and
-drops only the effort knobs. The substitute is a plain `GeneralLlm`, because a Google-served
-`:free` slug on the donated key answers 404. It was added 2026-09-28 for the napzter13 fork.
+drops only the effort knobs. The substitute is a plain `GeneralLlm` subclass (`FreeSupportLlm`) on the
+personal key, because a Google-served `:free` slug on the donated key answers 404. It was added
+2026-09-28 for the napzter13 fork.
+
+A role that sends a `response_format` (the page digest, the parser's constrained path, the gap-fill
+analyzer, each with `provider.require_parameters`) runs on `FREE_TIER_STRUCTURED_SUPPORT_MODEL`
+(`meta/muse-ember-1.1:free`) instead. No gemma endpoint supports structured outputs, so OpenRouter
+answered every page-digest call 404 "No endpoints found that can handle the requested parameters" and
+the digest fell back to BM25 (live 2026-12-14 11:38 and 12:08). The model was picked by one free call
+each, from inside kira-earn with the bot's key, on the real page-digest prompt, schema and 30 s wall
+(question 47197's research text): muse-ember answered in 13.3 s with 4 of 4 passages grounded,
+`nemotron-3.5-super-vl:free` and `liquid/lfm-3-1.7b:free` ran into the wall, `glm-5.3:free` answered 429,
+and gemma reproduced the 404 in 0.3 s. Its fallbacks are only models whose listing carries
+`structured_outputs`, so a stand-in can never 404 the same way. Both kinds are covered by the
+run-start roster check (`support` and `structured_support`).
+
+On a 429 ("temporarily rate-limited upstream", which gemma answered on most support calls on
+2026-12-14) `FreeSupportLlm` retries once on the next free model of its own kind: the first entry of
+that kind's fallback list other than the slug in use that the run-start check saw listed (any entry, if
+no check read the list). It logs `FREE_SUPPORT_RETRY` and returns the stand-in's answer, booked to the
+same role on the personal key; a second failure, and any failure other than a 429, propagates into the
+role's existing fail-soft path unchanged. Only `:free` slugs are ever on either list.
 
 What it is for is continuity, not savings. The ledger measurement in docs/KIRA-SETUP.md "Cost and
 credits" puts these roles at $0.07 to $0.12 a question, about 5 percent of spend. What the route

@@ -626,6 +626,13 @@ MARKER_SPECS: list[MarkerSpec] = [
         ),
     ),
     MarkerSpec(
+        "free_support_retry",
+        # Why: a free support model answered 429 and one stand-in took the call. Receipt: docs/telemetry_markers.md "FREE_SUPPORT_RETRY".
+        re.compile(
+            r"FREE_SUPPORT_RETRY:\s*role=(?P<role>\S+)\s+from=(?P<from_slug>\S+)\s+to=(?P<to_slug>\S+)\s+reason=(?P<reason>\S+)"
+        ),
+    ),
+    MarkerSpec(
         "research_provider",
         # Why: one line per question a free news rung (GDELT) ran for, ok or not, with its request count. Receipt: docs/telemetry_markers.md "RESEARCH_PROVIDER".
         re.compile(

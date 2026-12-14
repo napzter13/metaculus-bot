@@ -16,6 +16,7 @@ from forecasting_tools import GeneralLlm
 from metaculus_bot.constants import (
     DONATED_OPENROUTER_KEY_ENABLED_ENV,
     FREE_ROUTABLE_SUPPORT_ROLES,
+    FREE_TIER_STRUCTURED_SUPPORT_MODEL,
     FREE_TIER_SUPPORT_MODEL,
     OAI_ANTH_OPENROUTER_KEY_ENV,
     OPENROUTER_API_KEY_ENV,
@@ -23,7 +24,7 @@ from metaculus_bot.constants import (
     support_model_route,
 )
 from metaculus_bot.credit_telemetry import ROLE_METADATA_KEY
-from metaculus_bot.fallback_openrouter import FallbackOpenRouterLlm, build_llm_with_openrouter_fallback
+from metaculus_bot.fallback_openrouter import FallbackOpenRouterLlm, FreeSupportLlm, build_llm_with_openrouter_fallback
 from metaculus_bot.llm_configs import (
     DISAGREEMENT_ANALYZER_LLM,
     MARKET_QUERY_AUTHOR_LLM_CONFIG,
@@ -73,8 +74,20 @@ def test_paid_route_builds_the_configured_model_unchanged(monkeypatch: pytest.Mo
 
 
 @pytest.mark.parametrize("role", sorted(FREE_ROUTABLE_SUPPORT_ROLES))
-def test_free_route_moves_every_text_role_onto_a_plain_free_llm(monkeypatch: pytest.MonkeyPatch, role: str) -> None:
+@pytest.mark.parametrize(
+    ("schema", "free_model"),
+    [
+        (None, FREE_TIER_SUPPORT_MODEL),
+        # A schema role 404s on the plain support model ("No endpoints found that can handle the requested
+        # parameters", 2026-12-14), so it runs on the structured one.
+        ({"type": "json_object"}, FREE_TIER_STRUCTURED_SUPPORT_MODEL),
+    ],
+)
+def test_free_route_moves_every_text_role_onto_a_plain_free_llm(
+    monkeypatch: pytest.MonkeyPatch, role: str, schema: dict | None, free_model: str
+) -> None:
     monkeypatch.setenv(SUPPORT_MODEL_ROUTE_ENV, "free")
+    extra = {} if schema is None else {"response_format": schema}
     llm = build_llm_with_openrouter_fallback(
         _PAID_SUPPORT_SLUG,
         role=role,
@@ -82,16 +95,18 @@ def test_free_route_moves_every_text_role_onto_a_plain_free_llm(monkeypatch: pyt
         reasoning_effort="low",
         timeout=30,
         allowed_tries=1,
-        response_format={"type": "json_object"},
+        **extra,
     )
-    assert type(llm) is GeneralLlm, "a :free Google slug on the donated key answers 404"
-    assert llm.model == FREE_TIER_SUPPORT_MODEL
+    assert isinstance(llm, FreeSupportLlm)
+    assert not isinstance(llm, FallbackOpenRouterLlm), "a :free Google slug on the donated key answers 404"
+    assert llm.model == free_model
+    assert llm.model.endswith(":free")
     assert _role(llm) == role, "the spend ledger must still book the call under its role"
     kwargs = llm.litellm_kwargs
     assert "reasoning" not in kwargs
     assert "reasoning_effort" not in kwargs
     assert kwargs["timeout"] == 30, "the role's own wall must survive the swap"
-    assert kwargs["response_format"] == {"type": "json_object"}, "structured-output roles keep their schema"
+    assert kwargs.get("response_format") == schema, "structured-output roles keep their schema"
 
 
 @pytest.mark.parametrize(
