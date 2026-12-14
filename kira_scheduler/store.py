@@ -32,7 +32,10 @@ _TRANSIENT_RE = re.compile(r"TRANSIENT_NETWORK_SKIP:\s*stage=(?P<stage>\S+)\s+er
 # one that fell below the publish floor logs the "Only k/n forecasters succeeded" ERROR instead.
 _SURVIVED_RE = re.compile(r"FORECASTERS_SURVIVED:\s*question=\S+\s+survived=(\d+)/(\d+)")
 _UNPUBLISHED_RE = re.compile(r"Only (\d+)/(\d+) forecasters succeeded for Q ")
-_PRIMARY_RE = re.compile(r"RESEARCH_PRIMARY:\s*question=\S+\s+provider=(?P<provider>\S+)\s+status=(?P<status>\S+)")
+_PRIMARY_RE = re.compile(
+    r"RESEARCH_PRIMARY:\s*question=\S+\s+provider=(?P<provider>\S+)\s+status=(?P<status>\S+)"
+    r"(?:\s+fallback=(?P<fallback>\S+))?"
+)
 _ROSTER_CHECK_RE = re.compile(r"FREE_ROSTER_CHECK:\s*status=(?P<status>\S+)")
 _ROSTER_SWAP_RE = re.compile(
     r"FREE_ROSTER_SWAP:\s*role=(?P<role>\S+)\s+configured=(?P<configured>\S+)\s+replacement=(?P<replacement>\S+)"
@@ -137,11 +140,12 @@ def scan_quality(path: Path) -> dict[str, Any]:
     would fall outside it), in log order.
 
     ``survival``: ``(survived, configured)`` per question that reached the forecaster fan-out.
-    ``primary``: ``(provider, status)`` per question's primary research provider. ``roster_checked``:
+    ``primary``: ``(provider, status, fallback)`` per question's primary research provider; ``fallback`` names
+    the rung that answered in its place (``gdelt``, ``openrouter``, ...) or is None. ``roster_checked``:
     the run-start free-roster check read the model list; ``roster_swaps``: ``configured->replacement``.
     """
     survival: list[tuple[int, int]] = []
-    primary: list[tuple[str, str]] = []
+    primary: list[tuple[str, str, str | None]] = []
     swaps: list[str] = []
     checked = False
     try:
@@ -150,7 +154,7 @@ def scan_quality(path: Path) -> dict[str, Any]:
                 if (match := _SURVIVED_RE.search(line) or _UNPUBLISHED_RE.search(line)) is not None:
                     survival.append((int(match.group(1)), int(match.group(2))))
                 elif (match := _PRIMARY_RE.search(line)) is not None:
-                    primary.append((match["provider"], match["status"]))
+                    primary.append((match["provider"], match["status"], match["fallback"]))
                 elif (match := _ROSTER_SWAP_RE.search(line)) is not None:
                     swaps.append(f"{_short_slug(match['configured'])}->{_short_slug(match['replacement'])}")
                 elif (match := _ROSTER_CHECK_RE.search(line)) is not None:

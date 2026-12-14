@@ -119,8 +119,8 @@ class ResearchOrchestrator:
         self._primary_name: str | None = None
 
     def _log_primary_outcome(self, qid: int | None, provider_results: list[ProviderResult]) -> None:
-        """One ``RESEARCH_PRIMARY`` line per question: the Kira scheduler turns a run whose every line
-        says neither ``ok``, ``inactive`` nor ``fallback`` into an AMBER "research down" status (docs/telemetry_markers.md)."""
+        """One ``RESEARCH_PRIMARY`` line per question: the Kira scheduler turns a run whose ``ok`` or ``inactive``
+        lines are not a strict majority into an AMBER research status (docs/telemetry_markers.md)."""
         primary = next((pr for pr in provider_results if pr.name == self._primary_name), None)
         if primary is None:
             return

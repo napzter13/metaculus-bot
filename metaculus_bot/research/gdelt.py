@@ -9,9 +9,10 @@ No LLM anywhere: the free support model is often rate-limited, so the query is b
 title by rule (``build_queries``). No page is fetched: titles and dates only.
 
 Politeness is GDELT's own rule, not a guess: it answers 429 "Please limit requests to one every 5
-seconds", so one process-wide gate spaces every request by ``GDELT_MIN_REQUEST_SPACING_S`` and, after a
-429, holds every caller off for ``GDELT_RATE_LIMIT_COOLDOWN_S``. A question makes one request, two at
-most (the second, broader, only when the first found nothing), inside ``GDELT_WALL_S``.
+seconds", so one gate spaces every request by ``GDELT_MIN_REQUEST_SPACING_S`` and, after a 429, holds every
+caller off for ``GDELT_RATE_LIMIT_COOLDOWN_S``; it is shared by every process on ``GDELT_GATE_DIR`` (the
+tournament and MiniBench runs can overlap). A question makes one request, two at most (the second,
+broader, only when the first found nothing and ``GDELT_MIN_REQUEST_WALL_LEFT_S`` of ``GDELT_WALL_S`` is left).
 
 It never raises into a forecast: every failure returns ``""`` and logs one ``RESEARCH_PROVIDER`` line
 (docs/telemetry_markers.md). Receipt: docs/research.md "GDELT headlines (zero-credit)".
@@ -20,12 +21,18 @@ It never raises into a forecast: every failure returns ``""`` and logs one ``RES
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import fcntl
+import json
 import logging
+import math
+import os
 import re
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -34,14 +41,18 @@ from forecasting_tools import MetaculusQuestion
 from metaculus_bot.constants import (
     GDELT_DEFAULT_TIMESPAN_DAYS,
     GDELT_DOC_API_URL,
+    GDELT_GATE_DIR_ENV,
     GDELT_MAX_RECORDS,
     GDELT_MAX_REQUESTS_PER_QUESTION,
     GDELT_MAX_TIMESPAN_DAYS,
+    GDELT_MAX_URL_CHARS,
     GDELT_MIN_REQUEST_SPACING_S,
+    GDELT_MIN_REQUEST_WALL_LEFT_S,
     GDELT_MIN_TIMESPAN_DAYS,
     GDELT_QUEUE_WAIT_S,
     GDELT_RATE_LIMIT_COOLDOWN_S,
     GDELT_REQUEST_TIMEOUT_S,
+    GDELT_SECTION_MAX_CHARS,
     GDELT_USER_AGENT,
     GDELT_WALL_S,
 )
@@ -198,11 +209,17 @@ def _clean_title(raw: object) -> str:
     return re.sub(r"\s+", " ", title).strip()[:300]
 
 
+# Characters that could end the markdown link or open code or HTML inside the research bundle, percent-encoded
+# (a link with them removed would point somewhere else; encoded, it still resolves).
+_URL_ESCAPES = str.maketrans({"(": "%28", ")": "%29", "`": "%60", "<": "%3C", ">": "%3E", "[": "%5B", "]": "%5D"})
+
+
 def _clean_url(raw: object) -> str:
     url = str(raw or "").strip()
     if not re.match(r"https?://", url) or any(c.isspace() for c in url):
         return ""
-    return url.replace("(", "%28").replace(")", "%29")
+    url = url.translate(_URL_ESCAPES)
+    return url if len(url) <= GDELT_MAX_URL_CHARS else ""
 
 
 def _title_key(title: str) -> str:
@@ -257,22 +274,41 @@ def format_headlines(headlines: list[Headline], *, query: str, days: int) -> str
         "## Recent Developments & Current News",
         "",
     ]
+    text = "\n".join(lines)
     for h in headlines:
-        lines += [
-            f"**{h.title}**",
-            f"Publish date: {h.seen.strftime('%B %d, %Y %I:%M %p')} UTC",
-            f"Source:[{h.domain}]({h.url})" + (f" (also reported by: {', '.join(h.also)})" if h.also else ""),
-            "",
-        ]
-    return "\n".join(lines)
+        entry = "\n".join(
+            [
+                f"**{h.title}**",
+                f"Publish date: {h.seen.strftime('%B %d, %Y %I:%M %p')} UTC",
+                f"Source:[{h.domain}]({h.url})" + (f" (also reported by: {', '.join(h.also)})" if h.also else ""),
+                "",
+            ]
+        )
+        # GDELT_SECTION_MAX_CHARS bounds the section, cut at a whole headline (newest kept).
+        if len(text) + 1 + len(entry) > GDELT_SECTION_MAX_CHARS:
+            break
+        text += "\n" + entry
+    return text
+
+
+_GATE_LOCK_NAME = "gdelt_gate.lock"
+_GATE_STAMP_NAME = "gdelt_gate.json"
 
 
 class _Gate:
-    """Process-wide request spacing and 429 cooldown, first come first served."""
+    """Request spacing and 429 cooldown, first come first served, shared by every process on one gate dir.
+
+    Times are wall-clock epochs, since two processes share no monotonic clock. Each process keeps its own
+    copy too, so a gate dir that cannot be used (unset, unwritable) still spaces the process's own requests.
+    A turn RESERVES its slot under the file lock and sleeps outside it, so no process holds the lock while it
+    waits; after the sleep it rereads the cooldown, so a 429 another process met meanwhile is honoured.
+    """
 
     def __init__(self) -> None:
         self._lock: asyncio.Lock | None = None
         self._next_allowed = 0.0
+        self._cooldown_until = 0.0
+        self._warned = False
 
     def _get_lock(self) -> asyncio.Lock:
         if self._lock is None:
@@ -283,21 +319,106 @@ class _Gate:
         """Wait for this caller's request slot; False (no wait at all) when it lies beyond ``max_wait``."""
         started = time.monotonic()
         async with self._get_lock():
-            wait = self._next_allowed - time.monotonic()
-            if wait > max_wait - (time.monotonic() - started):
+            slot = await asyncio.to_thread(self._reserve, max_wait - (time.monotonic() - started))
+            if slot is None:
                 return False
+            wait = slot - time.time()
             if wait > 0:
                 await asyncio.sleep(wait)
-            self._next_allowed = time.monotonic() + GDELT_MIN_REQUEST_SPACING_S
-            return True
+            # Another process may have met a 429 while this one slept: its cooldown wins over the reservation.
+            return not await asyncio.to_thread(self._cooling_down)
 
     def rate_limited(self) -> None:
-        self._next_allowed = max(self._next_allowed, time.monotonic() + GDELT_RATE_LIMIT_COOLDOWN_S)
+        until = time.time() + GDELT_RATE_LIMIT_COOLDOWN_S
+        self._cooldown_until = max(self._cooldown_until, until)
+        with self._shared() as shared:
+            shared["cooldown_until"] = max(shared.get("cooldown_until", 0.0), until)
 
     def reset(self) -> None:
-        """Tests: forget the clock (and a lock bound to a closed event loop)."""
+        """Tests: forget the clock (and a lock bound to a closed event loop). The gate dir is not touched."""
         self._lock = None
         self._next_allowed = 0.0
+        self._cooldown_until = 0.0
+        self._warned = False
+
+    def _reserve(self, budget: float) -> float | None:
+        """The epoch this caller may send at, reserved; None (nothing reserved) when it is over ``budget`` away."""
+        with self._shared() as shared:
+            now = time.time()
+            start = max(
+                now,
+                self._next_allowed,
+                self._cooldown_until,
+                shared.get("next", 0.0),
+                shared.get("cooldown_until", 0.0),
+            )
+            if start - now > budget:
+                return None
+            self._next_allowed = start + GDELT_MIN_REQUEST_SPACING_S
+            shared["next"] = max(shared.get("next", 0.0), self._next_allowed)
+            return start
+
+    def _cooling_down(self) -> bool:
+        with self._shared() as shared:
+            return max(self._cooldown_until, shared.get("cooldown_until", 0.0)) > time.time()
+
+    @contextlib.contextmanager
+    def _shared(self) -> Iterator[dict[str, float]]:
+        """The gate dir's stamps under its exclusive lock, written back if changed; ``{}`` without a usable dir."""
+        directory = os.environ.get(GDELT_GATE_DIR_ENV, "").strip()
+        fd = self._open_lock(Path(directory)) if directory else None
+        if fd is None:
+            yield {}
+            return
+        stamp = Path(directory) / _GATE_STAMP_NAME
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            state = _read_stamps(stamp)
+            before = dict(state)
+            yield state
+            if state != before:
+                _write_stamps(stamp, state)
+        finally:
+            os.close(fd)  # closing drops the flock
+
+    def _open_lock(self, directory: Path) -> int | None:
+        try:
+            return os.open(directory / _GATE_LOCK_NAME, os.O_RDWR | os.O_CREAT, 0o640)
+        except OSError as exc:
+            if not self._warned:
+                self._warned = True
+                logger.warning("GDELT gate dir unusable (%s); spacing this process alone", type(exc).__name__)
+            return None
+
+
+def _read_stamps(path: Path) -> dict[str, float]:
+    """The stamp file's two epochs; anything unreadable, odd or implausibly far ahead is no stamp at all.
+
+    The ceiling is the furthest a real stamp can lie ahead (a cooldown, or a reservation inside the queue
+    wait), so a corrupt file or a wall clock stepped back can delay GDELT by at most that, never lock it out.
+    """
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    ceiling = time.time() + GDELT_RATE_LIMIT_COOLDOWN_S + GDELT_QUEUE_WAIT_S + GDELT_MIN_REQUEST_SPACING_S
+    stamps: dict[str, float] = {}
+    for key in ("next", "cooldown_until"):
+        value = raw.get(key) if isinstance(raw, dict) else None
+        if isinstance(value, int | float) and math.isfinite(value):
+            stamps[key] = min(float(value), ceiling)
+    return stamps
+
+
+def _write_stamps(path: Path, stamps: dict[str, float]) -> None:
+    """Atomically, so a reader never sees half a file. A failed write only loses one stamp: the lock still spaced."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(stamps), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
 
 
 _GATE = _Gate()
@@ -347,13 +468,24 @@ class _Outcome:
     text: str = ""
 
 
+async def _take_turn(deadline: float | None) -> bool:
+    """A gate turn for the next request: the first waits up to the queue wait; a later one is skipped unless
+    ``GDELT_MIN_REQUEST_WALL_LEFT_S`` of the question's wall is still left once its turn comes, since a
+    request sent with less only spends a turn on a sure timeout (what the last request found stands)."""
+    if deadline is None:
+        return await _GATE.turn(GDELT_QUEUE_WAIT_S)
+    max_wait = deadline - time.monotonic() - GDELT_MIN_REQUEST_WALL_LEFT_S
+    if max_wait < 0 or not await _GATE.turn(max_wait):
+        return False
+    return deadline - time.monotonic() >= GDELT_MIN_REQUEST_WALL_LEFT_S
+
+
 async def _search(queries: list[str], days: int, outcome: _Outcome) -> None:
     """Run the queries in order until one finds headlines; ``outcome`` is filled in place, so a caller that
     times the whole search out still reports how many requests went out."""
     deadline: float | None = None  # GDELT_WALL_S from this question's first turn at the gate
     for query in queries:
-        max_wait = GDELT_QUEUE_WAIT_S if deadline is None else deadline - time.monotonic()
-        if max_wait <= 0 or not await _GATE.turn(max_wait):
+        if not await _take_turn(deadline):
             if outcome.requests == 0:
                 outcome.status = "backoff"
             return

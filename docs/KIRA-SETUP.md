@@ -272,7 +272,7 @@ status said green: each run with a question exited 1 (red), and the empty run 20
 to green. The scheduler now reads three of the bot's markers from the WHOLE log of every finished run
 (not a blip), keeps the verdict in its state across runs, and reports `amber` with the reason first in
 the summary (`AMBER: tournament forecasters 1/3 on 5 questions in a row; ...`). An empty run changes
-none of them. Reasons are ordered by kind, survival first, roster swap second and research down last,
+none of them. Reasons are ordered by kind, survival first, roster swap second and research down (or thin) last,
 and one reason shared by several workflows is one entry naming them all (`tournament+minibench research
 down (...)`). Research down stays on for as long as the AskNews wallet is empty, so it goes last: a new
 reason always leads the summary instead of hiding behind it.
@@ -280,7 +280,8 @@ reason always leads the summary instead of hiding behind it.
 | Reason | From | Clears when |
 |---|---|---|
 | `forecasters k/n on N questions in a row` | `FORECASTERS_SURVIVED` (and the "Only k/n forecasters succeeded" error), fewer than two thirds surviving on 3 or more consecutive questions | a question with at least two thirds surviving |
-| `research down (<provider> <statuses> all run)` | `RESEARCH_PRIMARY`: on every question of a run the primary provider's status was neither `ok`, `fallback` nor `inactive` (`errored`, `deadline` and `empty` count; `fallback` means a stand-in, GDELT on the free tier, delivered news; `inactive` is off by design) | a run in which news arrived (`ok` or `fallback`) or the primary was off by design for any question |
+| `research down (<provider> <statuses> all run)` | `RESEARCH_PRIMARY`: on every question of a run the primary provider's status was neither `ok` nor `inactive` (off by design), and no stand-in answered | a run in which the primary answered (`ok` or `inactive`) on a strict majority of its questions |
+| `research thin: <provider> down, gdelt 3/20` (or `<provider> ok k/n, ...`) | `RESEARCH_PRIMARY`: the primary answered on half the questions or fewer, and a stand-in (`fallback=gdelt` on the free tier, a paid search rung on a funded run) carried some; each stand-in is named with its share. Better than nothing, never green: one GDELT answer in twenty must not hide an AskNews outage (review of 3ed036d) | the same as research down |
 | `free roster swapped a->b` | `FREE_ROSTER_SWAP`: a configured `:free` slug was delisted and ran as a stand-in | a run whose list check swapped nothing (the roster in code was fixed) |
 
 Red still wins: a failed last run or four blips in a row is `red` whatever the quality says. Each

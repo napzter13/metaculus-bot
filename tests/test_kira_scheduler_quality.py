@@ -28,8 +28,22 @@ def _survived(qid: int, survived: int, configured: int = 3) -> str:
     return f"FORECASTERS_SURVIVED: question={qid} survived={survived}/{configured} models={_MODELS}"
 
 
-def _primary(qid: int, status: str) -> str:
-    return f"RESEARCH_PRIMARY: question={qid} provider=asknews status={status}"
+def _primary(qid: int, status: str, fallback: str | None = None) -> str:
+    tail = f" fallback={fallback}" if fallback else ""
+    return f"RESEARCH_PRIMARY: question={qid} provider=asknews status={status}{tail}"
+
+
+def _run(**counts: int) -> list[str]:
+    """One run's RESEARCH_PRIMARY lines: ``ok=3, errored=2, gdelt=4`` (a stand-in name means status=fallback)."""
+    lines: list[str] = []
+    for name, count in counts.items():
+        for _ in range(count):
+            qid = len(lines) + 1
+            if name in {"ok", "errored", "deadline", "empty", "inactive"}:
+                lines.append(_primary(qid, name))
+            else:
+                lines.append(_primary(qid, "fallback", name))
+    return lines
 
 
 _SWAP = (
@@ -105,10 +119,17 @@ class TestResearchDown:
         assert status["health"] == "amber"
         assert "research down (asknews errored all run)" in status["summary"]
 
-    def test_one_question_with_research_is_not_down(self, tmp_path: Path) -> None:
-        sched = _walk(tmp_path, [[_primary(1, "errored"), _primary(2, "ok")]])
+    def test_a_primary_majority_is_up(self, tmp_path: Path) -> None:
+        sched = _walk(tmp_path, [_run(ok=11, errored=9)])
         assert _view(sched)["research_down"] is False
         assert _status(sched)["health"] == "green"
+
+    def test_half_is_not_a_majority(self, tmp_path: Path) -> None:
+        """One ok question of two used to clear the verdict; a run is up only on a strict majority."""
+        sched = _walk(tmp_path, [_run(ok=1, errored=1)])
+        status = _status(sched)
+        assert status["health"] == "amber"
+        assert "research thin: asknews ok 1/2" in status["summary"]
 
     def test_it_holds_through_empty_runs_and_clears_when_research_returns(self, tmp_path: Path) -> None:
         sched = _walk(tmp_path, [[_primary(1, "errored")], [], [_primary(2, "ok")]])
@@ -121,16 +142,41 @@ class TestResearchDown:
         assert _view(sched)["research_down"] is True
         assert "research down (asknews deadline/errored all run)" in _status(sched)["summary"]
 
-    @pytest.mark.parametrize("status", ["empty", "deadline", "errored"])
-    def test_every_status_but_ok_fallback_and_inactive_is_down(self, tmp_path: Path, status: str) -> None:
+    @pytest.mark.parametrize("status", ["empty", "deadline", "errored", "fallback"])
+    def test_every_status_but_ok_and_inactive_is_down(self, tmp_path: Path, status: str) -> None:
         assert _view(_walk(tmp_path, [[_primary(1, status)]]))["research_down"] is True
 
-    def test_gdelt_answering_for_an_empty_asknews_clears_research_down(self, tmp_path: Path) -> None:
-        """2026-12-14: AskNews 402 on every question, GDELT headlines in its place. The forecasters got
-        news, so research is not down; the run before, with nothing at all, was."""
-        line = "RESEARCH_PRIMARY: question={q} provider=asknews status=fallback fallback=gdelt"
-        sched = _walk(tmp_path, [[_primary(1, "errored")], [line.format(q=2), line.format(q=3)]])
-        assert _view(sched)["research_down"] is False
+    def test_one_gdelt_answer_in_twenty_is_not_green(self, tmp_path: Path) -> None:
+        """Review of 3ed036d: with ``fallback`` counted as up, one GDELT answer cleared a run of twenty."""
+        sched = _walk(tmp_path, [_run(errored=19, gdelt=1)])
+        status = _status(sched)
+        assert status["health"] == "amber"
+        assert "research thin: asknews down, gdelt 1/20" in status["summary"]
+
+    def test_gdelt_carrying_every_question_is_still_amber_and_named(self, tmp_path: Path) -> None:
+        """2026-12-14: AskNews 402 on every question, GDELT in its place. Better than nothing, never green."""
+        sched = _walk(tmp_path, [_run(gdelt=20)])
+        assert _view(sched)["research_down"] is True
+        assert "research thin: asknews down, gdelt 20/20" in _status(sched)["summary"]
+
+    def test_a_partial_run_names_the_primary_share_and_each_stand_in(self, tmp_path: Path) -> None:
+        sched = _walk(tmp_path, [_run(ok=4, errored=2, gdelt=3, openrouter=1)])
+        assert "research thin: asknews ok 4/10, gdelt 3/10, openrouter 1/10" in _status(sched)["summary"]
+
+    def test_a_funded_runs_paid_fallback_is_degraded_too(self, tmp_path: Path) -> None:
+        sched = _walk(tmp_path, [_run(perplexity=3)])
+        assert _status(sched)["health"] == "amber"
+        assert "research thin: asknews down, perplexity 3/3" in _status(sched)["summary"]
+
+    def test_a_fallback_line_without_a_name_still_counts(self, tmp_path: Path) -> None:
+        sched = _walk(tmp_path, [[_primary(1, "fallback")]])
+        assert "research thin: asknews down, unknown 1/1" in _status(sched)["summary"]
+
+    def test_a_majority_with_a_few_stand_ins_is_up(self, tmp_path: Path) -> None:
+        assert _status(_walk(tmp_path, [_run(ok=6, gdelt=5)]))["health"] == "green"
+
+    def test_research_returning_clears_a_thin_verdict(self, tmp_path: Path) -> None:
+        sched = _walk(tmp_path, [_run(gdelt=3), _run(ok=3)])
         assert _status(sched)["health"] == "green"
 
     def test_inactive_is_off_by_design_not_down(self, tmp_path: Path) -> None:
@@ -207,6 +253,8 @@ def test_scan_quality_reads_the_bot_markers_in_order(tmp_path: Path) -> None:
             [
                 f"2026-12-11 18:10:57,638 - metaculus_bot.forecaster - INFO - {_survived(47197, 1)}",
                 f"2026-12-11 18:04:02,380 - metaculus_bot.research.orchestrator - INFO - {_primary(47197, 'errored')}",
+                f"2026-12-11 18:04:03,000 - metaculus_bot.research.orchestrator - INFO - "
+                f"{_primary(47198, 'fallback', 'gdelt')}",
                 f"2026-12-11 18:03:10,000 - metaculus_bot.free_roster - WARNING - {_SWAP}",
                 f"2026-12-11 18:03:10,001 - metaculus_bot.free_roster - INFO - {_CHECK_OK}",
             ]
@@ -214,7 +262,7 @@ def test_scan_quality_reads_the_bot_markers_in_order(tmp_path: Path) -> None:
     )
     assert store.scan_quality(log) == {
         "survival": [(1, 3)],
-        "primary": [("asknews", "errored")],
+        "primary": [("asknews", "errored", None), ("asknews", "fallback", "gdelt")],
         "roster_checked": True,
         "roster_swaps": ["qwen3.8-27b->glm-5.3"],
     }

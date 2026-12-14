@@ -255,6 +255,20 @@ GDELT_WALL_S: float = 20.0
 # httpx per-operation timeout; GDELT took 16.2 s to answer on 2026-12-14, and the wall still bounds it.
 GDELT_REQUEST_TIMEOUT_S: float = 20.0
 GDELT_MAX_REQUESTS_PER_QUESTION: int = 2  # the second only when the first found nothing
+# A request is not sent with less than this left on the question's wall: GDELT took 16.2 s to answer on
+# 2026-12-14, so a request started with 2 s left only spends a turn (and GDELT's patience) on a sure timeout.
+GDELT_MIN_REQUEST_WALL_LEFT_S: float = 5.0
+# The whole GDELT section's ceiling in the research bundle, cut at a whole headline. 25 headlines render to
+# about 3,500 characters in the 2026-12-14 recording, so this binds only on unusually long titles or URLs.
+GDELT_SECTION_MAX_CHARS: int = 4_000
+# A headline whose URL is longer than this is dropped: a real article URL is well under it, and a long one is
+# mostly tracking noise the forecasters cannot use.
+GDELT_MAX_URL_CHARS: int = 300
+# The directory the GDELT request gate shares between processes (tournament and MiniBench run as separate
+# processes and can overlap): a lock file and a stamp file holding the next allowed request and any 429
+# cooldown, read at every turn, so a process that starts inside another's cooldown honours it. The Kira
+# scheduler sets it to the program's work dir for every run; unset, the gate is per process (tests, local).
+GDELT_GATE_DIR_ENV: str = "GDELT_GATE_DIR"
 
 # A URL list here replaces cli.py's EXAMPLE_QUESTIONS. Receipt: docs/constants.md "TEST_QUESTIONS_OVERRIDE_ENV".
 TEST_QUESTIONS_OVERRIDE_ENV: str = "TEST_QUESTIONS_OVERRIDE"

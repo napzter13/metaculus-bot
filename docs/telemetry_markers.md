@@ -78,7 +78,7 @@ incidents behind the design.
 | `TRANSIENT_NETWORK_SKIP` | `cli.py:_skip_run_for_transient_network` | A run skipped (exit 0) because DNS, connect or a timeout failed in the identity preflight or the question fetch. |
 | `FREE_ROSTER_SWAP` | `free_roster.py:check_free_roster` | Run-start WARNING: a configured `:free` slug is missing from OpenRouter's public model list and runs as a listed stand-in (or `none`). Alertable: the Kira scheduler shows AMBER. |
 | `FREE_ROSTER_CHECK` | `free_roster.py:check_free_roster` | Run-start: whether the free-roster check read the model list (`ok`) or kept the configured roster (`unavailable`, `implausible`). |
-| `RESEARCH_PRIMARY` | `research/orchestrator.py:_log_primary_outcome` | Per question: the primary research provider's status (and `fallback=<vendor>` when one answered in its place). A run with no `ok`, `fallback` or `inactive` is "research down" (AMBER on Kira). |
+| `RESEARCH_PRIMARY` | `research/orchestrator.py:_log_primary_outcome` | Per question: the primary research provider's status (and `fallback=<vendor>` when one answered in its place). A run whose `ok` or `inactive` lines are not a strict majority is "research down" or "research thin" (AMBER on Kira). |
 | `RESEARCH_PROVIDER` | `research/gdelt.py:gdelt_headlines` | Per question GDELT ran for: its outcome, article and request counts, timespan and latency. Never blocks a forecast. |
 | `RESEARCH_FALLBACK_SKIPPED` | `research/orchestrator.py:_attempt_research_fallback` | Per question: AskNews failed, GDELT found nothing, and the paid fallback was skipped because the free tier (zero-credit posture) is on. |
 | `QUESTION_CAP_FORFEIT` | `forecaster.py:forecast_questions` | The `max_questions_per_run` cap. |
@@ -1200,17 +1200,18 @@ Per question, the primary research provider's `ProviderResult.status` (`ok`, `fa
 `errored`, `inactive`, `deadline`), from `research/orchestrator.py:_log_primary_outcome` beside the
 provider-diagnostics block, with a trailing `fallback=<vendor>` when a fallback answered in the primary's
 place (`fallback=gdelt` on the free tier). Not emitted when no primary was selected, or on a
-cached-research hit. The Kira scheduler calls a run whose every line is neither `ok`, `fallback` nor
-`inactive` "research down" and reports AMBER until a run shows news arriving again (docs/KIRA-SETUP.md
-"Run quality"); `fallback` counts as news arriving, as the bot's own `SUCCEEDED_STATUSES` does.
+cached-research hit. The Kira scheduler calls a run's research up only when `ok` or `inactive` lines are a
+strict majority; otherwise it reports AMBER, "research down" when nothing stood in and "research thin:
+asknews down, gdelt 3/20" naming each `fallback=<vendor>` and its share when something did
+(docs/KIRA-SETUP.md "Run quality"). A stand-in, free or paid, is degraded research, never up.
 
 ### RESEARCH_PROVIDER
 
 One INFO line per question the GDELT rung ran for (docs/research.md "GDELT headlines (zero-credit)"):
 `RESEARCH_PROVIDER: provider=gdelt question=<id> status=<s> articles=<n> requests=<n> days=<n>
 latency_ms=<n> detail=<d>`. `status` is `ok` (headlines returned), `empty` (GDELT found nothing),
-`no_terms` (the title held nothing to search; no request), `backoff` (the process is inside a 429
-cooldown or the turn at the gate was too far off; no request), `rate_limited` (GDELT answered 429; the
+`no_terms` (the title held nothing to search; no request), `backoff` (the gate is inside a 429 cooldown,
+its own or another process's on the same gate dir, or the turn at the gate was too far off; no request), `rate_limited` (GDELT answered 429; the
 cooldown starts), `timeout` (the wall ran out) or `error` (`detail` names the exception class, or
 `refused_query` for a plain-text refusal). `requests` is 0 to 2. The rung never raises: every status but
 `ok` returns no text, and the caller goes on without it.

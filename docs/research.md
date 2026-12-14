@@ -293,17 +293,33 @@ lone phrase's words searched on their own. The timespan is the news since the qu
 clamped to 7 to 30 days (14 when the question carries no open time).
 
 Politeness follows GDELT's own rule, which is stricter than the 1 s the brief asked for: it answers 429
-"Please limit requests to one every 5 seconds", so one process-wide gate spaces every request by
-`GDELT_MIN_REQUEST_SPACING_S` (5.5 s), first come first served, and after a 429 nobody in the process calls
-for `GDELT_RATE_LIMIT_COOLDOWN_S` (60 s): questions inside the cooldown skip without a request. A question
-waits at most `GDELT_QUEUE_WAIT_S` (45 s) for its turn (six questions fail over from AskNews at about the
-same moment), then has `GDELT_WALL_S` (20 s) for its one or two requests. The User-Agent names the bot.
+"Please limit requests to one every 5 seconds", so one gate spaces every request by
+`GDELT_MIN_REQUEST_SPACING_S` (5.5 s), first come first served, and after a 429 nobody calls for
+`GDELT_RATE_LIMIT_COOLDOWN_S` (60 s): questions inside the cooldown skip without a request. The gate is
+shared across processes, since the tournament and MiniBench runs are separate processes that can overlap
+and GDELT's limit is per client: the Kira scheduler sets `GDELT_GATE_DIR` to the program's work dir, and
+the gate keeps a lock file and a stamp file there (the next allowed request and any cooldown, as wall-clock
+epochs). A turn reserves its slot under the lock and sleeps outside it, then rereads the cooldown, so a 429
+another process met meanwhile is honoured, and a process that starts inside another's cooldown honours it
+from its first turn. A stamp further ahead than any real one could be (a corrupt file, a clock stepped back)
+is clamped, so it can delay GDELT by about two minutes at most, never lock it out. Without the variable
+(tests, a local run) or with an unusable dir the gate spaces its own process alone. A question waits at most
+`GDELT_QUEUE_WAIT_S` (45 s) for its turn (six questions fail over from AskNews at about the same moment),
+then has `GDELT_WALL_S` (20 s) for its one or two requests; the second is not sent with under
+`GDELT_MIN_REQUEST_WALL_LEFT_S` (5 s) of that wall left, checked again once its turn comes, since a
+request sent with seconds left only spends a turn on a sure timeout. The User-Agent names the bot.
+
+Headlines are untrusted text in the research bundle: titles lose markdown and HTML characters, a URL has
+`` ` ``, `<`, `>`, brackets and parentheses percent-encoded (so it still resolves) and is dropped above
+`GDELT_MAX_URL_CHARS` (300), and the whole section stops at the last whole headline under
+`GDELT_SECTION_MAX_CHARS` (4,000; the 2026-12-14 recording renders under it whole).
 
 It never raises into a forecast: every outcome returns text or `""` and logs one
 `RESEARCH_PROVIDER: provider=gdelt question=<id> status=<ok|empty|no_terms|backoff|rate_limited|timeout|error> ...`
-line (docs/telemetry_markers.md). The Kira scheduler counts a question whose AskNews failed and whose
-GDELT answered as research working (`status=fallback`), so the AMBER "research down" clears while GDELT
-answers.
+line (docs/telemetry_markers.md). The Kira scheduler does not count GDELT as research working: a run is
+up only when AskNews answered on a strict majority of its questions, and a run GDELT carried while AskNews
+was down stays AMBER with a reason that names it (`research thin: asknews down, gdelt 3/20`;
+docs/KIRA-SETUP.md "Run quality").
 
 GDELT's own capacity is the weak point. On 2026-12-14 every request from the Kira host, and one from an
 unrelated host, got 429 from about 11:25 to 11:54 UTC (requests minutes apart, one after 5 idle minutes),

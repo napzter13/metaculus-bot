@@ -24,9 +24,10 @@ from typing import Any
 import pytest
 
 from kira_scheduler import scheduler as scheduler_module
-from kira_scheduler.scheduler import Scheduler
+from kira_scheduler.scheduler import GDELT_GATE_DIR_ENV, Scheduler
 from kira_scheduler.spec import MODE_DEFAULTS, WORKFLOWS
 from kira_scheduler.store import prune_old, prune_work, write_json_atomic
+from metaculus_bot.constants import GDELT_GATE_DIR_ENV as BOT_SPELLING
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _OK_LINE = "CREDIT_RUN_SUMMARY: n_questions=3 charged_usd=0.1234 usd_per_question=0.0411"
@@ -802,3 +803,15 @@ def test_slots_are_the_only_time_source_the_clock_injection_is_enough() -> None:
     # ticks() cannot drive, or the catch-up and timeout tests above would stop meaning anything.
     assert callable(Scheduler.tick)
     assert timedelta(seconds=scheduler_module.TICK_S) <= timedelta(seconds=2)
+
+
+def test_every_run_shares_one_gdelt_gate_dir(tmp_path: Path) -> None:
+    """Tournament and MiniBench can overlap; GDELT's limit is per client, so both runs get the same gate dir."""
+    assert GDELT_GATE_DIR_ENV == BOT_SPELLING, (
+        "the scheduler imports nothing from the bot: the spellings are pinned here"
+    )
+    code = "import os, sys; open(sys.argv[1], 'w').write(os.environ.get('GDELT_GATE_DIR', ''))"
+    sched = _make(tmp_path, code=code, environ=_ONLY_TOURNAMENT)
+    sched.startup(_t(10, 3, 30))
+    _settle(sched, _t(10, 4))
+    assert (tmp_path / "flag").read_text() == str(sched.work_dir)

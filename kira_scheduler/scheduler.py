@@ -22,7 +22,8 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -54,17 +55,41 @@ BLIP_HOST_HINT = "check the connection, or check the configured host (METACULUS_
 # questions in a row is a roster problem, not bad luck: 2026-10-20 to 12-14 ran on one model of three
 # while every run said green.
 LOW_SURVIVAL_AMBER_STREAK = 3
+# The bot's metaculus_bot.constants.GDELT_GATE_DIR_ENV (the scheduler imports nothing from the bot; a test pins
+# the two spellings together).
+GDELT_GATE_DIR_ENV = "GDELT_GATE_DIR"
 HEALTHY_SURVIVAL = (2, 3)  # survived/configured at or above this fraction is a healthy question
-# The primary research provider answered (``ok``), a fallback answered in its place (``fallback``: on the
-# free tier that is GDELT headlines while the AskNews wallet is empty; the bot's own SUCCEEDED_STATUSES), or
-# it is off by design (``inactive``, AskNews off-season). Anything else on every question of a run
-# (errored, deadline, empty) is research down: the forecasters got no news.
-RESEARCH_UP_STATUSES = frozenset({"ok", "fallback", "inactive"})
+# The primary research provider answered (``ok``) or is off by design (``inactive``, AskNews off-season). A
+# run's research is up only when such questions are the strict majority. A fallback answering in its place
+# (``fallback``: GDELT headlines on the free tier, a paid search rung on a funded run) is degraded, never up:
+# one GDELT answer in twenty must not turn the status green while AskNews is down (review of 3ed036d).
+RESEARCH_UP_STATUSES = frozenset({"ok", "inactive"})
 # Summary order: what can newly go wrong first, so a fresh reason is never hidden behind a standing one
 # (research_down stays on for as long as the AskNews wallet is empty).
 _REASON_ORDER = ("survival", "roster", "research")
 
 CommandFor = Callable[[Workflow], list[str]]
+
+
+def research_note(primary: Sequence[tuple[str, str, str | None]]) -> str | None:
+    """The amber reason one run's ``RESEARCH_PRIMARY`` lines earn, or None when its research is up.
+
+    Up: the primary answered (or is off by design) on a strict majority of the run's questions. Otherwise
+    ``research down (asknews errored all run)`` when nothing stood in, or ``research thin: asknews down,
+    gdelt 3/20`` naming every stand-in and, when the primary answered some, its own share.
+    """
+    total = len(primary)
+    up = sum(1 for _, status, _ in primary if status in RESEARCH_UP_STATUSES)
+    if 2 * up > total:
+        return None
+    provider = primary[-1][0]
+    stand_ins = Counter(fallback or "unknown" for _, status, fallback in primary if status == "fallback")
+    if not up and not stand_ins:
+        statuses = "/".join(sorted({status for _, status, _ in primary}))
+        return f"research down ({provider} {statuses} all run)"
+    own = f"{provider} ok {up}/{total}" if up else f"{provider} down"
+    shares = ", ".join(f"{name} {count}/{total}" for name, count in sorted(stand_ins.items()))
+    return f"research thin: {own}" + (f", {shares}" if shares else "")
 
 
 @dataclass
@@ -323,6 +348,8 @@ class Scheduler:
             suffix += 1
         run_id = f"kira-{wf.name}-{stamp}"
         child_env = envmod.build_child_env(wf, self.environ, run_id)
+        # One GDELT gate for every workflow: tournament and MiniBench can overlap, and GDELT's limit is per client.
+        child_env[GDELT_GATE_DIR_ENV] = str(self.work_dir)
         state = self._wstate(wf)
         prev_handled = self._handled(wf)
         handle = log_path.open("ab")
@@ -481,12 +508,11 @@ class Scheduler:
             state["low_survival_streak"] = int(state.get("low_survival_streak", 0)) + 1 if low else 0
             state["last_survival"] = f"{survived}/{configured}"
         if quality["primary"]:
-            down = all(status not in RESEARCH_UP_STATUSES for _, status in quality["primary"])
-            state["research_down"] = down
-            state["research_down_provider"] = quality["primary"][-1][0] if down else None
-            state["research_down_statuses"] = (
-                "/".join(sorted({status for _, status in quality["primary"]})) if down else None
-            )
+            note = research_note(quality["primary"])
+            state["research_down"] = note is not None
+            state["research_note"] = note
+            for legacy in ("research_down_provider", "research_down_statuses"):
+                state.pop(legacy, None)
         if quality["roster_checked"]:
             state["roster_swaps"] = list(quality["roster_swaps"])
 
@@ -501,8 +527,11 @@ class Scheduler:
         if state.get("roster_swaps"):
             reasons.append(("roster", f"free roster swapped {','.join(state['roster_swaps'])}"))
         if state.get("research_down"):
-            statuses = state.get("research_down_statuses") or "errored"
-            reasons.append(("research", f"research down ({state.get('research_down_provider')} {statuses} all run)"))
+            note = state.get("research_note")
+            if not note:  # state written before research_note existed
+                statuses = state.get("research_down_statuses") or "errored"
+                note = f"research down ({state.get('research_down_provider')} {statuses} all run)"
+            reasons.append(("research", note))
         return reasons
 
     def _quality_reasons(self, wf: Workflow) -> list[str]:
