@@ -280,7 +280,7 @@ reason always leads the summary instead of hiding behind it.
 | Reason | From | Clears when |
 |---|---|---|
 | `forecasters k/n on N questions in a row` | `FORECASTERS_SURVIVED` (and the "Only k/n forecasters succeeded" error), fewer than two thirds surviving on 3 or more consecutive questions | a question with at least two thirds surviving |
-| `research down (<provider> <statuses> all run)` | `RESEARCH_PRIMARY`: on every question of a run the primary provider's status was neither `ok` nor `inactive` (`errored`, `deadline`, `empty` and `fallback` all count; `inactive` is off by design) | a run in which the primary answered (`ok`) or was off by design for any question |
+| `research down (<provider> <statuses> all run)` | `RESEARCH_PRIMARY`: on every question of a run the primary provider's status was neither `ok`, `fallback` nor `inactive` (`errored`, `deadline` and `empty` count; `fallback` means a stand-in, GDELT on the free tier, delivered news; `inactive` is off by design) | a run in which news arrived (`ok` or `fallback`) or the primary was off by design for any question |
 | `free roster swapped a->b` | `FREE_ROSTER_SWAP`: a configured `:free` slug was delisted and ran as a stand-in | a run whose list check swapped nothing (the roster in code was fixed) |
 
 Red still wins: a failed last run or four blips in a row is `red` whatever the quality says. Each

@@ -48,11 +48,13 @@ from metaculus_bot.constants import (
     PERPLEXITY_RESEARCH_MODEL_VIA_OPENROUTER,
     PERPLEXITY_WALL_TIMEOUT,
     RESEARCH_PROVIDER_ENV,
+    forecaster_free_tier_enabled,
 )
 from metaculus_bot.credit_telemetry import llm_call_metadata, plain_llm_key_alias
 from metaculus_bot.fallback_openrouter import build_llm_with_openrouter_fallback
 from metaculus_bot.llm_retry import invoke_with_transient_retry
 from metaculus_bot.prompts import OUTSIDE_VENUE_MARKET_ODDS_POLICY, web_research_prompt
+from metaculus_bot.research.gdelt import gdelt_provider
 from metaculus_bot.research.provider_diagnostics import record_provider_detail
 from metaculus_bot.research.raw_log import record_raw_research
 
@@ -543,6 +545,10 @@ native_search_provider = _native_search_provider
 # ---------------------------------------------------------------------------
 
 
+# The rungs that spend money: refused on the free tier, forced or not.
+_PAID_PROVIDERS = frozenset({"exa", "perplexity", "openrouter"})
+
+
 def _forced_provider_choice(
     forced_lc: str,
     *,
@@ -574,6 +580,26 @@ def _forced_provider_choice(
         return _perplexity_provider(use_open_router=True, is_benchmarking=is_benchmarking), "openrouter"
     # Any other value behaves as auto
     return None
+
+
+def _free_tier_choice(forced_lc: str) -> tuple[ResearchCallable, str]:
+    """The free tier's whole ladder: AskNews when its keys are set, else GDELT, and nothing after it.
+
+    Exa, Perplexity and OpenRouter are paid, so they are never even considered: an unfunded OpenRouter
+    key would otherwise make Perplexity-via-OpenRouter the primary the day the AskNews keys are removed.
+    A forced paid provider is refused (the zero-credit posture cannot be bought around) and the free
+    ladder runs instead; a forced ``asknews`` still fails loudly without its keys.
+    """
+    has_asknews = bool(os.getenv(ASKNEWS_CLIENT_ID_ENV) and os.getenv(ASKNEWS_SECRET_ENV))
+    if forced_lc in _PAID_PROVIDERS:
+        logger.warning(
+            "RESEARCH_PROVIDER=%s is a paid provider and the free tier is on (FORECASTER_FREE_TIER_ENABLED); "
+            "running the free ladder (asknews, else gdelt)",
+            forced_lc,
+        )
+    if forced_lc == "asknews" and not has_asknews:
+        raise ValueError("RESEARCH_PROVIDER=asknews requires ASKNEWS_CLIENT_ID and ASKNEWS_SECRET to be set")
+    return (_asknews_provider(), "asknews") if has_asknews else (gdelt_provider(), "gdelt")
 
 
 def _auto_provider_choice(
@@ -623,15 +649,22 @@ def choose_provider_with_name(
 
     Priority order replicates pre-refactor behaviour:
     1. AskNews (ASKNEWS_CLIENT_ID & ASKNEWS_SECRET)
+    1b. On the free tier (FORECASTER_FREE_TIER_ENABLED): GDELT, and nothing after it (``_free_tier_choice``).
     2. Exa.ai (EXA_API_KEY)
     3. Perplexity (PERPLEXITY_API_KEY)
     4. Perplexity via OpenRouter (OPENROUTER_API_KEY)
     5. Fallback stub that returns an empty string.
 
     ``RESEARCH_PROVIDER`` forces a specific provider; an unrecognized value falls
-    through to the priority order above.
+    through to the priority order above. ``gdelt`` can always be forced; on the free tier a forced paid
+    provider is refused and the free ladder runs instead.
     """
     forced = os.getenv(RESEARCH_PROVIDER_ENV)
+    forced_lc = (forced or "").strip().lower()
+    if forced_lc == "gdelt":
+        return gdelt_provider(), "gdelt"
+    if forecaster_free_tier_enabled():
+        return _free_tier_choice(forced_lc)
     if forced:
         choice = _forced_provider_choice(
             forced.strip().lower(),

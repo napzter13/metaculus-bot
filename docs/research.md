@@ -213,10 +213,17 @@ priority order and returns the first provider whose credentials are present:
    route: `PERPLEXITY_RESEARCH_MODEL_VIA_OPENROUTER`.
 5. **Empty stub** if none of the above: research is just the add-on providers.
 
+**On the free tier the ladder stops after AskNews.** With `FORECASTER_FREE_TIER_ENABLED` on, rung 1 is
+followed by **GDELT** (free, keyless, "GDELT headlines (zero-credit)" below) and nothing else: Exa and
+both Perplexity routes are paid, so they are never even considered. A forced paid provider
+(`RESEARCH_PROVIDER=exa|perplexity|openrouter`) is refused on the free tier with a WARNING and the free
+ladder runs instead; `RESEARCH_PROVIDER=gdelt` forces GDELT on any tier. Before 2026-12-14 removing the AskNews keys would have made Perplexity-via-OpenRouter the
+primary on the unfunded key.
+
 In production the AskNews credentials are present, so Exa and the two Perplexity
 routes never run as the primary. They are fallbacks, not peers. To force a
 specific primary regardless of credentials, set `RESEARCH_PROVIDER=<name>`
-(`asknews` / `exa` / `perplexity` / `openrouter`); any other value behaves as
+(`asknews` / `gdelt` / `exa` / `perplexity` / `openrouter`); any other value behaves as
 auto. Forcing `asknews` without the AskNews creds fails loudly rather than
 silently picking a different provider.
 
@@ -252,13 +259,57 @@ orders by cost, because it only ever fires after AskNews has already failed.
 It selects the first fallback with credentials; failure of that selected provider
 does not advance to another fallback.
 
-**Zero-credit mode skips the fallback entirely.** Every rung is a paid call, so while
-`FORECASTER_FREE_TIER_ENABLED` is on (the posture of a bot whose keys hold no credit) no rung is
-tried: the orchestrator logs `RESEARCH_FALLBACK_SKIPPED: provider=asknews reason=zero_credit_mode`
-and AskNews is recorded as `errored`. There is no free substitute on purpose: no free model has
-web search, so one would answer from stale training data dressed as news. On 2026-12-11 the AskNews
-wallet was empty and each question asked OpenRouter-Perplexity for 65,536 tokens on the unfunded key,
-refused only because the key held a few cents.
+**Zero-credit mode: GDELT, then nothing paid.** Every rung above is a paid call, so while
+`FORECASTER_FREE_TIER_ENABLED` is on (the posture of a bot whose keys hold no credit) the one rung tried
+is GDELT headlines (`_call_gdelt`, below), before any paid rung is looked at. When GDELT answers, its
+headlines stand in for AskNews (status `fallback`, section `## News Headlines (GDELT)`). When it finds
+nothing or fails, no paid rung is tried: the orchestrator logs
+`RESEARCH_FALLBACK_SKIPPED: provider=asknews reason=zero_credit_mode` and AskNews is recorded as
+`errored`. No free LLM substitutes on purpose: no free model has web search, so one would answer from
+stale training data dressed as news. On 2026-12-11 the AskNews wallet was empty and each question asked
+OpenRouter-Perplexity for 65,536 tokens on the unfunded key, refused only because the key held a few
+cents; from then until 2026-12-14 the forecasters had no news at all.
+
+### GDELT headlines (zero-credit)
+
+`research/gdelt.py` asks the GDELT DOC 2.0 API (`GDELT_DOC_API_URL`; free, no key, built for programmatic
+use) for recent English-language articles about the question, and renders title, date, domain and URL in
+the AskNews article shape (bold title, `Publish date:`, `Source:[domain](url)`), newest first, from at most
+`GDELT_MAX_RECORDS` (25) articles, deduplicated by domain and normalised title. The same title on other
+domains folds into one entry, `(also reported by: a.com, b.com)`: the first live answer (2026-12-14) held 25
+articles but only 11 distinct headlines, AP stories run by several papers, and one entry per paper would
+spend the list on repeats. Titles and dates only: no page is fetched,
+and the text says so, so the forecasters read them as headlines, not articles. Headline text is stripped
+of markdown and the URL of anything that would break its link.
+
+The query is built by rule, never by an LLM (the free support model is often rate-limited): the title's
+capitalised runs become names (quoted when several words; a run longer than three words is a Title Case
+stretch and its words count as keywords), then its other words in title order, minus scaffolding,
+resolution language, generic verbs, calendar words, numbers, ordinals and figures, up to four terms plus
+`sourcelang:english`. Two-letter names are spelled out (`US` as `"United States"`), because GDELT refuses
+very short words. When the first query finds nothing (or GDELT refuses it as plain text), one broader query
+follows: the first name with the first keyword (`"United States" snow` for the snow-cover question), or a
+lone phrase's words searched on their own. The timespan is the news since the question opened,
+clamped to 7 to 30 days (14 when the question carries no open time).
+
+Politeness follows GDELT's own rule, which is stricter than the 1 s the brief asked for: it answers 429
+"Please limit requests to one every 5 seconds", so one process-wide gate spaces every request by
+`GDELT_MIN_REQUEST_SPACING_S` (5.5 s), first come first served, and after a 429 nobody in the process calls
+for `GDELT_RATE_LIMIT_COOLDOWN_S` (60 s): questions inside the cooldown skip without a request. A question
+waits at most `GDELT_QUEUE_WAIT_S` (45 s) for its turn (six questions fail over from AskNews at about the
+same moment), then has `GDELT_WALL_S` (20 s) for its one or two requests. The User-Agent names the bot.
+
+It never raises into a forecast: every outcome returns text or `""` and logs one
+`RESEARCH_PROVIDER: provider=gdelt question=<id> status=<ok|empty|no_terms|backoff|rate_limited|timeout|error> ...`
+line (docs/telemetry_markers.md). The Kira scheduler counts a question whose AskNews failed and whose
+GDELT answered as research working (`status=fallback`), so the AMBER "research down" clears while GDELT
+answers.
+
+GDELT's own capacity is the weak point. On 2026-12-14 every request from the Kira host, and one from an
+unrelated host, got 429 from about 11:25 to 11:54 UTC (requests minutes apart, one after 5 idle minutes),
+each refusal taking 9 to 12 s; at 12:04 one answered 25 articles in 16.2 s, and by 12:05 it refused again.
+Third-party users report the same unpredictable 429s. Expect runs where it is down; those runs stay AMBER "research down",
+which is true. No retry inside the wall: a 429 alone takes most of the 20 s.
 
 One AskNews error is treated specially: a `403011` "subscription is not currently
 active" signature (`is_asknews_subscription_error`, `research/providers.py`) is

@@ -121,9 +121,17 @@ class TestResearchDown:
         assert _view(sched)["research_down"] is True
         assert "research down (asknews deadline/errored all run)" in _status(sched)["summary"]
 
-    @pytest.mark.parametrize("status", ["empty", "fallback", "deadline"])
-    def test_every_status_but_ok_and_inactive_is_down(self, tmp_path: Path, status: str) -> None:
+    @pytest.mark.parametrize("status", ["empty", "deadline", "errored"])
+    def test_every_status_but_ok_fallback_and_inactive_is_down(self, tmp_path: Path, status: str) -> None:
         assert _view(_walk(tmp_path, [[_primary(1, status)]]))["research_down"] is True
+
+    def test_gdelt_answering_for_an_empty_asknews_clears_research_down(self, tmp_path: Path) -> None:
+        """2026-12-14: AskNews 402 on every question, GDELT headlines in its place. The forecasters got
+        news, so research is not down; the run before, with nothing at all, was."""
+        line = "RESEARCH_PRIMARY: question={q} provider=asknews status=fallback fallback=gdelt"
+        sched = _walk(tmp_path, [[_primary(1, "errored")], [line.format(q=2), line.format(q=3)]])
+        assert _view(sched)["research_down"] is False
+        assert _status(sched)["health"] == "green"
 
     def test_inactive_is_off_by_design_not_down(self, tmp_path: Path) -> None:
         sched = _walk(tmp_path, [[_primary(1, "inactive"), _primary(2, "inactive")]])

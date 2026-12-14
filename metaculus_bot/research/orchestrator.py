@@ -51,6 +51,7 @@ from metaculus_bot.prompts import OUTSIDE_VENUE_MARKET_ODDS_POLICY
 from metaculus_bot.research import degradation_views
 from metaculus_bot.research.asknews_summarization import summarize_asknews
 from metaculus_bot.research.gap_fill_stages import run_gap_fill_passes
+from metaculus_bot.research.gdelt import gdelt_headlines
 from metaculus_bot.research.provider_diagnostics import (
     SUCCEEDED_STATUSES,
     ProviderResult,
@@ -119,9 +120,19 @@ class ResearchOrchestrator:
 
     def _log_primary_outcome(self, qid: int | None, provider_results: list[ProviderResult]) -> None:
         """One ``RESEARCH_PRIMARY`` line per question: the Kira scheduler turns a run whose every line
-        says ``errored`` into an AMBER "research down" status (docs/telemetry_markers.md)."""
+        says neither ``ok``, ``inactive`` nor ``fallback`` into an AMBER "research down" status (docs/telemetry_markers.md)."""
         primary = next((pr for pr in provider_results if pr.name == self._primary_name), None)
-        if primary is not None:
+        if primary is None:
+            return
+        if primary.fallback_provider:
+            logger.info(
+                "RESEARCH_PRIMARY: question=%s provider=%s status=%s fallback=%s",
+                qid,
+                primary.name,
+                primary.status,
+                primary.fallback_provider,
+            )
+        else:
             logger.info("RESEARCH_PRIMARY: question=%s provider=%s status=%s", qid, primary.name, primary.status)
 
     def _record_research_budget_cut(self, question: MetaculusQuestion, *, fast_path: bool) -> None:
@@ -485,7 +496,9 @@ class ResearchOrchestrator:
         except Exception as exc:
             if self._allow_research_fallback and provider_name == "asknews":
                 logger.warning(f"Primary research provider '{provider_name}' failed with {type(exc).__name__}: {exc}")
-                fallback_text, fallback_name = await self._attempt_research_fallback(question.question_text)
+                fallback_text, fallback_name = await self._attempt_research_fallback(
+                    question.question_text, question=question
+                )
                 if fallback_text is not None:
                     record_provider_detail(
                         getattr(question, "id_of_question", None),
@@ -500,16 +513,22 @@ class ResearchOrchestrator:
                     return (fallback_text, fallback_name)
             raise
 
-    async def _attempt_research_fallback(self, question_text: str) -> tuple[str | None, str | None]:
+    async def _attempt_research_fallback(
+        self, question_text: str, *, question: MetaculusQuestion | None = None
+    ) -> tuple[str | None, str | None]:
         """Return ``(research_text, provider_name)``, or ``(None, None)`` if no rung answered.
 
         The provider name rides back so the caller can label the section with the vendor
         that actually answered; rendering it as AskNews mislabeled the source in the
         published comment and in the archive.
         """
-        # Every rung is a paid call, and the free tier is the zero-credit posture: skip, never spend.
-        # See docs/research.md "AskNews fallback (primary-only)".
+        # The free tier is the zero-credit posture: GDELT (free, keyless) is its only rung, tried before any
+        # paid rung is even looked at, and the paid rungs are skipped whatever GDELT returns.
+        # See docs/research.md "AskNews fallback (primary-only)" and "GDELT headlines (zero-credit)".
         if forecaster_free_tier_enabled():
+            headlines = await self._call_gdelt(question_text, question=question)
+            if headlines:
+                return (headlines, "gdelt")
             logger.warning("RESEARCH_FALLBACK_SKIPPED: provider=asknews reason=zero_credit_mode")
             return (None, None)
         # Ordered by cost, not index quality. See docs/research.md "AskNews fallback (primary-only)".
@@ -526,6 +545,11 @@ class ResearchOrchestrator:
         except Exception as fallback_exc:  # noqa: BLE001  # HARNESS-SCAN-EXEMPT-broad-except — best-effort fallback; logs and returns None so the primary error propagates
             logger.warning(f"Fallback research provider also failed: {type(fallback_exc).__name__}: {fallback_exc}")
         return (None, None)
+
+    async def _call_gdelt(self, question_text: str, *, question: MetaculusQuestion | None = None) -> str:
+        """GDELT headlines; ``""`` on any failure (it logs its own RESEARCH_PROVIDER line, never raises)."""
+        qid = getattr(question, "id_of_question", None) if question is not None else None
+        return await gdelt_headlines(question_text, qid=qid, question=question)
 
     async def _call_perplexity(self, question: MetaculusQuestion | str, use_open_router: bool = True) -> str:
         question_text = question.question_text if isinstance(question, MetaculusQuestion) else question

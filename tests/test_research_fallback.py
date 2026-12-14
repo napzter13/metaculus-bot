@@ -630,7 +630,8 @@ class TestPerplexityMarketOddsPolicy:
 class TestZeroCreditModeNeverSpendsOnTheFallback:
     """2026-12-11: AskNews answered 402 (wallet depleted) and the fallback then asked a PAID Perplexity
     model on the unfunded OpenRouter key for 65,536 tokens; only the key's tiny balance refused it.
-    Under the free tier (the zero-credit posture) every fallback rung is skipped with a marker."""
+    Under the free tier (the zero-credit posture) every paid fallback rung is skipped with a marker; only
+    GDELT (free, keyless) may answer, and here it finds nothing."""
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("present_key", ["OPENROUTER_API_KEY", "PERPLEXITY_API_KEY", "EXA_API_KEY"])
@@ -644,6 +645,8 @@ class TestZeroCreditModeNeverSpendsOnTheFallback:
         exa = AsyncMock(return_value="paid prose")
         monkeypatch.setattr(bot._research, "_call_perplexity", perplexity)
         monkeypatch.setattr(bot._research, "_call_exa_smart_searcher", exa)
+        gdelt = AsyncMock(return_value="")
+        monkeypatch.setattr(bot._research, "_call_gdelt", gdelt)
         for key in ("OPENROUTER_API_KEY", "PERPLEXITY_API_KEY", "EXA_API_KEY"):
             monkeypatch.delenv(key, raising=False)
         monkeypatch.setenv(present_key, "token")
@@ -654,6 +657,7 @@ class TestZeroCreditModeNeverSpendsOnTheFallback:
 
         perplexity.assert_not_awaited()
         exa.assert_not_awaited()
+        gdelt.assert_awaited_once()
         assert "paid prose" not in result
         assert "RESEARCH_FALLBACK_SKIPPED: provider=asknews reason=zero_credit_mode" in caplog.text
         block = bot._research.pop_provider_diagnostics(question.id_of_question)
@@ -666,11 +670,49 @@ class TestZeroCreditModeNeverSpendsOnTheFallback:
         monkeypatch.setattr(bot._research, "_select_research_providers", lambda fast_path=False: [(failing, "asknews")])
         fallback = AsyncMock(return_value="fallback research")
         monkeypatch.setattr(bot._research, "_call_perplexity", fallback)
+        gdelt = AsyncMock(return_value="gdelt headlines")
+        monkeypatch.setattr(bot._research, "_call_gdelt", gdelt)
         monkeypatch.setenv("OPENROUTER_API_KEY", "token")
         monkeypatch.setenv("FORECASTER_FREE_TIER_ENABLED", "false")
 
         assert "fallback research" in await bot.run_research(question)
         fallback.assert_awaited_once()
+        gdelt.assert_not_awaited()  # a funded run keeps its ladder exactly as it was
+
+
+class TestFreeTierFallsBackToGdeltHeadlines:
+    """2026-12-14: with the AskNews wallet empty the free tier had no news at all. GDELT is the free rung,
+    tried before any paid rung is even looked at; when it answers, research counts as working."""
+
+    _HEADLINES = "Here are the relevant news headlines (GDELT: ...):\n\n**Ceasefire talks resume**\n"
+
+    @pytest.mark.asyncio
+    async def test_gdelt_answers_for_a_failed_asknews(self, monkeypatch, question, base_llms, caplog) -> None:
+        bot = TemplateForecaster(llms=base_llms, aggregation_strategy=AggregationStrategy.MEAN)
+        failing = AsyncMock(side_effect=RuntimeError("402001 - Your wallet balance is depleted"))
+        bot._research._primary_name = "asknews"
+        monkeypatch.setattr(bot._research, "_select_research_providers", lambda fast_path=False: [(failing, "asknews")])
+        paid = AsyncMock(return_value="paid prose")
+        monkeypatch.setattr(bot._research, "_call_perplexity", paid)
+        monkeypatch.setattr(bot._research, "_call_exa_smart_searcher", paid)
+        gdelt = AsyncMock(return_value=self._HEADLINES)
+        monkeypatch.setattr(bot._research, "_call_gdelt", gdelt)
+        monkeypatch.setenv("OPENROUTER_API_KEY", "token")
+        monkeypatch.setenv("FORECASTER_FREE_TIER_ENABLED", "true")
+
+        with caplog.at_level("INFO", logger="metaculus_bot.research.orchestrator"):
+            result = await bot.run_research(question)
+
+        assert "## News Headlines (GDELT)" in result
+        assert "Ceasefire talks resume" in result
+        paid.assert_not_awaited()
+        gdelt_call = gdelt.await_args
+        assert gdelt_call is not None
+        assert gdelt_call.kwargs["question"] is question
+        assert "RESEARCH_FALLBACK_SKIPPED" not in caplog.text
+        assert "RESEARCH_PRIMARY: question=999 provider=asknews status=fallback fallback=gdelt" in caplog.text
+        block = bot._research.pop_provider_diagnostics(question.id_of_question)
+        assert "- asknews: fallback" in block
 
 
 class TestResearchPrimaryMarker:

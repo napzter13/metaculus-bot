@@ -55,9 +55,11 @@ BLIP_HOST_HINT = "check the connection, or check the configured host (METACULUS_
 # while every run said green.
 LOW_SURVIVAL_AMBER_STREAK = 3
 HEALTHY_SURVIVAL = (2, 3)  # survived/configured at or above this fraction is a healthy question
-# The primary research provider answered (``ok``) or is off by design (``inactive``, AskNews off-season).
-# Anything else on every question of a run (errored, deadline, empty, fallback) is research down.
-RESEARCH_UP_STATUSES = frozenset({"ok", "inactive"})
+# The primary research provider answered (``ok``), a fallback answered in its place (``fallback``: on the
+# free tier that is GDELT headlines while the AskNews wallet is empty; the bot's own SUCCEEDED_STATUSES), or
+# it is off by design (``inactive``, AskNews off-season). Anything else on every question of a run
+# (errored, deadline, empty) is research down: the forecasters got no news.
+RESEARCH_UP_STATUSES = frozenset({"ok", "fallback", "inactive"})
 # Summary order: what can newly go wrong first, so a fresh reason is never hidden behind a standing one
 # (research_down stays on for as long as the AskNews wallet is empty).
 _REASON_ORDER = ("survival", "roster", "research")

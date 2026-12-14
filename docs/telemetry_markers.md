@@ -78,8 +78,9 @@ incidents behind the design.
 | `TRANSIENT_NETWORK_SKIP` | `cli.py:_skip_run_for_transient_network` | A run skipped (exit 0) because DNS, connect or a timeout failed in the identity preflight or the question fetch. |
 | `FREE_ROSTER_SWAP` | `free_roster.py:check_free_roster` | Run-start WARNING: a configured `:free` slug is missing from OpenRouter's public model list and runs as a listed stand-in (or `none`). Alertable: the Kira scheduler shows AMBER. |
 | `FREE_ROSTER_CHECK` | `free_roster.py:check_free_roster` | Run-start: whether the free-roster check read the model list (`ok`) or kept the configured roster (`unavailable`, `implausible`). |
-| `RESEARCH_PRIMARY` | `research/orchestrator.py:_log_primary_outcome` | Per question: the primary research provider's status. A run with no `ok` or `inactive` is "research down" (AMBER on Kira). |
-| `RESEARCH_FALLBACK_SKIPPED` | `research/orchestrator.py:_attempt_research_fallback` | Per question: AskNews failed and the paid fallback was skipped because the free tier (zero-credit posture) is on. |
+| `RESEARCH_PRIMARY` | `research/orchestrator.py:_log_primary_outcome` | Per question: the primary research provider's status (and `fallback=<vendor>` when one answered in its place). A run with no `ok`, `fallback` or `inactive` is "research down" (AMBER on Kira). |
+| `RESEARCH_PROVIDER` | `research/gdelt.py:gdelt_headlines` | Per question GDELT ran for: its outcome, article and request counts, timespan and latency. Never blocks a forecast. |
+| `RESEARCH_FALLBACK_SKIPPED` | `research/orchestrator.py:_attempt_research_fallback` | Per question: AskNews failed, GDELT found nothing, and the paid fallback was skipped because the free tier (zero-credit posture) is on. |
 | `QUESTION_CAP_FORFEIT` | `forecaster.py:forecast_questions` | The `max_questions_per_run` cap. |
 | `SKIP_GUARD_UNREADABLE` | `forecaster.py:_drop_questions_with_unreadable_forecast_history` | Per-question WARNING: the re-spend guard could not read `my_forecasts`, so the question was dropped rather than treated as never forecast. |
 | `GEMINI_UNGROUNDED_SUPPRESSED` | `research/gemini_search.py:_format_grounded_response` | Gemini grounded-search suppression. |
@@ -1197,16 +1198,30 @@ role, no list read).
 
 Per question, the primary research provider's `ProviderResult.status` (`ok`, `fallback`, `empty`,
 `errored`, `inactive`, `deadline`), from `research/orchestrator.py:_log_primary_outcome` beside the
-provider-diagnostics block. Not emitted when no primary was selected, or on a cached-research hit. The
-Kira scheduler calls a run whose every line is neither `ok` nor `inactive` "research down" and reports
-AMBER until a run shows the primary answering again (docs/KIRA-SETUP.md "Run quality").
+provider-diagnostics block, with a trailing `fallback=<vendor>` when a fallback answered in the primary's
+place (`fallback=gdelt` on the free tier). Not emitted when no primary was selected, or on a
+cached-research hit. The Kira scheduler calls a run whose every line is neither `ok`, `fallback` nor
+`inactive` "research down" and reports AMBER until a run shows news arriving again (docs/KIRA-SETUP.md
+"Run quality"); `fallback` counts as news arriving, as the bot's own `SUCCEEDED_STATUSES` does.
+
+### RESEARCH_PROVIDER
+
+One INFO line per question the GDELT rung ran for (docs/research.md "GDELT headlines (zero-credit)"):
+`RESEARCH_PROVIDER: provider=gdelt question=<id> status=<s> articles=<n> requests=<n> days=<n>
+latency_ms=<n> detail=<d>`. `status` is `ok` (headlines returned), `empty` (GDELT found nothing),
+`no_terms` (the title held nothing to search; no request), `backoff` (the process is inside a 429
+cooldown or the turn at the gate was too far off; no request), `rate_limited` (GDELT answered 429; the
+cooldown starts), `timeout` (the wall ran out) or `error` (`detail` names the exception class, or
+`refused_query` for a plain-text refusal). `requests` is 0 to 2. The rung never raises: every status but
+`ok` returns no text, and the caller goes on without it.
 
 ### RESEARCH_FALLBACK_SKIPPED
 
-Per question, a WARNING when AskNews failed and the runtime fallback (OpenRouter-Perplexity, direct
-Perplexity, Exa: all paid) was NOT tried because `FORECASTER_FREE_TIER_ENABLED` is on, the zero-credit
-posture (docs/research.md "AskNews fallback (primary-only)"). AskNews is then recorded as `errored`,
-never as a fallback. Added 2026-12-14: with the AskNews wallet empty, every question asked a paid model
+Per question, a WARNING when AskNews failed, the free GDELT rung found nothing (its own
+`RESEARCH_PROVIDER` line says why), and the paid runtime fallback (OpenRouter-Perplexity, direct
+Perplexity, Exa) was NOT tried because `FORECASTER_FREE_TIER_ENABLED` is on, the zero-credit posture
+(docs/research.md "AskNews fallback (primary-only)"). AskNews is then recorded as `errored`, never as a
+fallback. Added 2026-12-14: with the AskNews wallet empty, every question asked a paid model
 on the unfunded OpenRouter key for 65,536 tokens and was refused only because the key's balance was a
 few cents.
 

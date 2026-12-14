@@ -231,7 +231,30 @@ RESEARCH_SECTION_CHAR_LIMIT: int = 44_999
 SUMMARY_SECTION_CHAR_LIMIT: int = 13_999
 COMMENT_CHAR_LIMIT: int = 149_999
 
-RESEARCH_PROVIDER_ENV: str = "RESEARCH_PROVIDER"  # auto|asknews|exa|perplexity|openrouter, case-insensitive
+RESEARCH_PROVIDER_ENV: str = "RESEARCH_PROVIDER"  # auto|asknews|gdelt|exa|perplexity|openrouter, case-insensitive
+
+# GDELT DOC 2.0: free, keyless news search, the zero-credit research rung (research/gdelt.py). Titles and
+# dates only: the bot fetches no article page. Receipt: docs/research.md "GDELT headlines (zero-credit)".
+GDELT_DOC_API_URL: str = "https://api.gdeltproject.org/api/v2/doc/doc"
+# Names the bot, as GDELT asks of programmatic users; no person's name or address.
+GDELT_USER_AGENT: str = "metaculus-bot/1.0 (automated forecasting research; headlines only)"
+GDELT_MAX_RECORDS: int = 25
+GDELT_DEFAULT_TIMESPAN_DAYS: int = 14  # when the question carries no open time
+GDELT_MIN_TIMESPAN_DAYS: int = 7  # a question opened today still gets a week of context
+GDELT_MAX_TIMESPAN_DAYS: int = 30
+# GDELT's own published limit is one request every 5 seconds per client (it answers 429 with that sentence),
+# so the process-wide gate spaces requests by more than that, whatever the brief's 1 s floor would allow.
+GDELT_MIN_REQUEST_SPACING_S: float = 5.5
+# After a 429 nobody in the process calls again for this long; questions inside it skip (status=backoff).
+GDELT_RATE_LIMIT_COOLDOWN_S: float = 60.0
+# The longest one question waits for its turn at the gate. Six questions research at once
+# (DEFAULT_MAX_CONCURRENT_RESEARCH), so the sixth's turn comes about 28 s after the first's.
+GDELT_QUEUE_WAIT_S: float = 45.0
+# One question's own GDELT work, from its turn at the gate to the last byte: both requests included.
+GDELT_WALL_S: float = 20.0
+# httpx per-operation timeout; GDELT took 16.2 s to answer on 2026-12-14, and the wall still bounds it.
+GDELT_REQUEST_TIMEOUT_S: float = 20.0
+GDELT_MAX_REQUESTS_PER_QUESTION: int = 2  # the second only when the first found nothing
 
 # A URL list here replaces cli.py's EXAMPLE_QUESTIONS. Receipt: docs/constants.md "TEST_QUESTIONS_OVERRIDE_ENV".
 TEST_QUESTIONS_OVERRIDE_ENV: str = "TEST_QUESTIONS_OVERRIDE"

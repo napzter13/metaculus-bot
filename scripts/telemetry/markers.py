@@ -626,10 +626,21 @@ MARKER_SPECS: list[MarkerSpec] = [
         ),
     ),
     MarkerSpec(
+        "research_provider",
+        # Why: one line per question a free news rung (GDELT) ran for, ok or not, with its request count. Receipt: docs/telemetry_markers.md "RESEARCH_PROVIDER".
+        re.compile(
+            r"RESEARCH_PROVIDER:\s*provider=(?P<provider>\S+)\s+question=(?P<question>\S+)\s+status=(?P<status>\S+)"
+            r"\s+articles=(?P<articles>\d+)\s+requests=(?P<requests>\d+)\s+days=(?P<days>\d+)"
+            r"\s+latency_ms=(?P<latency_ms>\d+)\s+detail=(?P<detail>\S+)"
+        ),
+        qid_kind=QID_KIND_QUESTION_ID,  # gdelt.py passes question.id_of_question
+    ),
+    MarkerSpec(
         "research_primary",
-        # Why: per-question primary outcome; a run with no ok/inactive is research down. Receipt: docs/telemetry_markers.md "RESEARCH_PRIMARY".
+        # Why: per-question primary outcome; a run with no ok/fallback/inactive is research down. Receipt: docs/telemetry_markers.md "RESEARCH_PRIMARY".
         re.compile(
             r"RESEARCH_PRIMARY:\s*question=(?P<question>\S+)\s+provider=(?P<provider>\S+)\s+status=(?P<status>\S+)"
+            r"(?:\s+fallback=(?P<fallback>\S+))?"
         ),
         qid_kind=QID_KIND_QUESTION_ID,  # orchestrator.py passes question.id_of_question
     ),

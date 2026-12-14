@@ -87,6 +87,19 @@ def _egress_guard_exempt(request: pytest.FixtureRequest) -> bool:
 
 
 @pytest.fixture(autouse=True)
+def _reset_gdelt_gate() -> Iterator[None]:
+    """GDELT's request gate is process-wide (spacing and 429 cooldown): each test starts with a clear clock,
+    so one test's request neither delays the next nor holds a lock bound to a closed event loop."""
+    from metaculus_bot.research import (
+        gdelt,  # HARNESS-SCAN-EXEMPT-function-level-import  # keeps conftest import-light
+    )
+
+    gdelt._GATE.reset()
+    yield
+    gdelt._GATE.reset()
+
+
+@pytest.fixture(autouse=True)
 def _block_network_egress(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
     """Block all real network egress during the test suite (money-safety backstop).
 
