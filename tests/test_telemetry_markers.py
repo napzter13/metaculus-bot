@@ -3863,6 +3863,8 @@ class TestFreeRosterAndResearchHealthMarkers:
             4,
             1,
         )
+        odd = _parse_one("FREE_ROSTER_CHECK: status=implausible listed=12 checked=4 swaps=0")
+        assert (odd["status"], odd["listed"], odd["swaps"]) == ("implausible", 12, 0)
         down = _parse_one("FREE_ROSTER_CHECK: status=unavailable error=ConnectError")
         assert (down["status"], down["error"], down["swaps"]) == ("unavailable", "ConnectError", None)
 

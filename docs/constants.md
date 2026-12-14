@@ -219,7 +219,9 @@ member drops, the median of three becomes a median of two or one, and the run st
 model until 2026-12-14.
 
 At run start (`cli.main`, before the bot is built) `free_roster.check_free_roster` reads
-`OPENROUTER_MODELS_URL`, OpenRouter's public model list (no key, free, `FREE_ROSTER_LIST_TIMEOUT_S`).
+`OPENROUTER_MODELS_URL`, OpenRouter's public model list (no key, free). `FREE_ROSTER_LIST_TIMEOUT_S` (10 s)
+bounds each httpx operation and `FREE_ROSTER_LIST_WALL_S` (20 s) the whole read, DNS and a trickling body
+included; any failure to read it, of whatever type, keeps the configured roster.
 Each configured free slug the list does not carry is replaced by the first entry of its role's ordered
 fallback list that IS listed and not already running: `_FREE_TIER_FORECASTER_FALLBACKS` in
 `llm_configs.py` for the forecasters, `FREE_TIER_SUPPORT_MODEL_FALLBACKS` here for the free parser and
@@ -232,8 +234,10 @@ forecasters, parser, summarizer and crux analyzer are rebuilt after the check
 
 What it cannot do: a slug that is listed but refuses every call (inkling:free answered 403 while listed,
 2026-10-05) passes the check. The scheduler's survival streak (docs/KIRA-SETUP.md "Run quality") is
-what catches that. A list it cannot read changes nothing (`FREE_ROSTER_CHECK: status=unavailable`), and
-a funded run, with neither free switch on, never reads the list.
+what catches that. A list it cannot read changes nothing (`FREE_ROSTER_CHECK: status=unavailable`), nor
+does an implausible one (`status=implausible`): no more than `FREE_ROSTER_MIN_LISTED_IDS` (100) ids, or
+none of the configured slugs on it. A partial or foreign answer would otherwise swap working slots for
+fallbacks the probe found worse. A funded run, with neither free switch on, never reads the list.
 
 ### support_model_route
 

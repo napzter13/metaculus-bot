@@ -96,8 +96,8 @@ means the fenced STRUCTURED FORECAST block parsed deterministically (`rung=block
 | `meta/muse-ember-1.1` | yes | 121.7 s | yes, block | 21.0 | new vendor; **slot 2** |
 | `nvidia/nemotron-3.5-super-vl` | yes | 76.8 s | yes, block | 28.5 | successor line of the one bake-off validated free forecaster; **slot 3** |
 | `nvidia/nemotron-3.5-lightning` | yes | 97.0 s | yes, block | 20.0 | fallback 1 |
-| `z-ai/glm-5.3` | no | 45.6 s | no | | 429 "rate-limited upstream" on all 4 tries; again on a retry 15 minutes later; fallback 2 |
-| `recursive/flint-v1.1` | no | 600.0 s | no | | ran into the wall; fallback 3 |
+| `z-ai/glm-5.3` | no | 45.6 s | no | | 429 "rate-limited upstream" on all 4 tries; again on a retry 15 minutes later; fallback 2, last |
+| `recursive/flint-v1.1` | no | 600.0 s | no | | ran into the wall; first listed as fallback 3, dropped on review (a slot that holds the fan-out to its deadline costs every survivor time) |
 
 Roster: `nemotron-3-ultra-550b-a55b:free` / `meta/muse-ember-1.1:free` / `nvidia/nemotron-3.5-super-vl:free`.
 Two of three are still NVIDIA; GLM would have been the third vendor but cannot get a call through today.

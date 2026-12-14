@@ -8,6 +8,8 @@ out: without it the delisted slug is what the rebuilt roster runs.
 from __future__ import annotations
 
 import logging
+import threading
+import time
 from collections.abc import Iterator
 
 import httpx
@@ -17,6 +19,7 @@ from forecasting_tools import GeneralLlm
 from metaculus_bot import free_roster, llm_configs
 from metaculus_bot.constants import (
     FORECASTER_FREE_TIER_ENABLED_ENV,
+    FREE_ROSTER_MIN_LISTED_IDS,
     FREE_TIER_SUPPORT_MODEL,
     FREE_TIER_SUPPORT_MODEL_FALLBACKS,
     OPENROUTER_MODELS_URL,
@@ -29,8 +32,12 @@ _CONFIGURED = [model for model, _ in llm_configs._FREE_TIER_FORECASTER_SLOTS]
 _FALLBACKS = list(llm_configs._FREE_TIER_FORECASTER_FALLBACKS)
 
 
+# Unrelated ids padding every injected list past FREE_ROSTER_MIN_LISTED_IDS, as the real one is (468 ids).
+_FILLER = frozenset(f"vendor{i}/model-{i}" for i in range(FREE_ROSTER_MIN_LISTED_IDS + 50))
+
+
 def _listed(*slugs: str) -> frozenset[str]:
-    return frozenset(slug.removeprefix("openrouter/") for slug in slugs)
+    return _FILLER | frozenset(slug.removeprefix("openrouter/") for slug in slugs)
 
 
 @pytest.fixture(autouse=True)
@@ -45,6 +52,13 @@ def free_mode(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(FORECASTER_FREE_TIER_ENABLED_ENV, "true")
     monkeypatch.setenv(SUPPORT_MODEL_ROUTE_ENV, "free")
     monkeypatch.setenv("OPENROUTER_API_KEY", "personal-test-key")
+
+
+def test_the_slot_that_timed_out_in_the_probe_is_no_fallback_and_glm_is_last() -> None:
+    """recursive/flint-v1.1 ran into the 600 s wall; glm-5.3 answered 429 twice (docs/roster_history.md)."""
+    assert not any("flint" in slug for slug in _FALLBACKS + list(FREE_TIER_SUPPORT_MODEL_FALLBACKS))
+    assert _FALLBACKS[-1] == "openrouter/z-ai/glm-5.3:free"
+    assert FREE_TIER_SUPPORT_MODEL_FALLBACKS[-1] == "openrouter/z-ai/glm-5.3:free"
 
 
 def test_the_roster_and_its_fallbacks_are_all_free_and_distinct() -> None:
@@ -86,9 +100,9 @@ class TestPlanSwaps:
 
 class TestCheckFreeRoster:
     def test_a_swap_is_logged_as_the_alertable_marker_and_resolves(self, caplog: pytest.LogCaptureFixture) -> None:
-        role = FreeRole("forecaster", ["openrouter/a/dead:free"], ["openrouter/b/live:free"])
+        role = FreeRole("forecaster", ["openrouter/a/keep:free", "openrouter/a/dead:free"], ["openrouter/b/live:free"])
         with caplog.at_level(logging.INFO, logger="metaculus_bot.free_roster"):
-            swaps = check_free_roster([role], fetch=lambda: _listed("openrouter/b/live:free"))
+            swaps = check_free_roster([role], fetch=lambda: _listed("openrouter/a/keep:free", "openrouter/b/live:free"))
         assert [s.replacement for s in swaps] == ["openrouter/b/live:free"]
         assert resolve_free_slug("openrouter/a/dead:free") == "openrouter/b/live:free"
         warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
@@ -99,7 +113,8 @@ class TestCheckFreeRoster:
 
     @pytest.mark.parametrize(
         "error",
-        [httpx.ConnectError("down"), ValueError("empty"), KeyError("data")],
+        # RuntimeError stands for anything else: a read failure of any kind keeps the roster, never ends the run.
+        [httpx.ConnectError("down"), ValueError("empty"), KeyError("data"), RuntimeError("anything")],
     )
     def test_an_unreadable_list_changes_nothing(self, caplog: pytest.LogCaptureFixture, error: Exception) -> None:
         def fetch() -> frozenset[str]:
@@ -112,6 +127,54 @@ class TestCheckFreeRoster:
         assert [r.getMessage() for r in caplog.records] == [
             f"FREE_ROSTER_CHECK: status=unavailable error={type(error).__name__}"
         ]
+
+    def test_a_hung_list_read_is_cut_at_the_wall_clock(
+        self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """httpx's timeout is per read: a trickling body or a stuck DNS lookup passes it. The wall does not."""
+        monkeypatch.setattr(free_roster, "FREE_ROSTER_LIST_WALL_S", 0.2)
+        release = threading.Event()
+
+        def hung() -> frozenset[str]:
+            release.wait(10)
+            return _listed("openrouter/b/live:free")
+
+        role = FreeRole("forecaster", ["openrouter/a/dead:free"], ["openrouter/b/live:free"])
+        started = time.monotonic()
+        with caplog.at_level(logging.WARNING, logger="metaculus_bot.free_roster"):
+            assert check_free_roster([role], fetch=hung) == []
+        release.set()
+        assert time.monotonic() - started < 2
+        assert [r.getMessage() for r in caplog.records] == ["FREE_ROSTER_CHECK: status=unavailable error=TimeoutError"]
+
+    @pytest.mark.parametrize(
+        ("listed", "why"),
+        [
+            (frozenset({"z-ai/glm-5.3:free", "nvidia/nemotron-3.5-lightning:free"}), "too short to be OpenRouter's"),
+            (_FILLER | {"nvidia/nemotron-3.5-lightning:free"}, "long, but carries none of the configured slugs"),
+            (
+                frozenset(sorted(_FILLER)[: FREE_ROSTER_MIN_LISTED_IDS - 1])
+                | {_CONFIGURED[0].removeprefix("openrouter/")},
+                "exactly the floor, configured slug and all: not more than it",
+            ),
+        ],
+    )
+    def test_an_implausible_list_swaps_nothing(
+        self, caplog: pytest.LogCaptureFixture, listed: frozenset[str], why: str
+    ) -> None:
+        """A partial answer would trade every working slot for a fallback known to be worse."""
+        roles = [FreeRole("forecaster", _CONFIGURED, _FALLBACKS)]
+        with caplog.at_level(logging.WARNING, logger="metaculus_bot.free_roster"):
+            assert check_free_roster(roles, fetch=lambda: listed) == [], why
+        assert all(resolve_free_slug(slug) == slug for slug in _CONFIGURED)
+        (message,) = [r.getMessage() for r in caplog.records]
+        assert message == f"FREE_ROSTER_CHECK: status=implausible listed={len(listed)} checked=3 swaps=0"
+
+    def test_a_list_just_over_the_floor_with_one_configured_slug_is_trusted(self) -> None:
+        listed = frozenset(list(_FILLER)[:FREE_ROSTER_MIN_LISTED_IDS]) | {_CONFIGURED[0].removeprefix("openrouter/")}
+        assert len(listed) == FREE_ROSTER_MIN_LISTED_IDS + 1
+        roles = [FreeRole("forecaster", _CONFIGURED[:2], _FALLBACKS)]
+        assert [s.configured for s in check_free_roster(roles, fetch=lambda: listed)] == [_CONFIGURED[1]]
 
     def test_a_funded_run_reads_no_list(self) -> None:
         def fetch() -> frozenset[str]:

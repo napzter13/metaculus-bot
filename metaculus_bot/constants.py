@@ -267,8 +267,13 @@ FREE_TIER_SUPPORT_MODEL_FALLBACKS: tuple[str, ...] = (
 )
 # OpenRouter's public model list: no key, no cost. The run-start free-roster check reads it.
 OPENROUTER_MODELS_URL: str = "https://openrouter.ai/api/v1/models"
-# Bounded so a slow list read costs a run seconds, not its slot; on timeout the configured roster runs.
-FREE_ROSTER_LIST_TIMEOUT_S: float = 20.0
+# httpx's per-operation timeout (connect, each read) for the list read.
+FREE_ROSTER_LIST_TIMEOUT_S: float = 10.0
+# The whole list read, DNS and a trickling body included: past it the configured roster runs unchanged.
+FREE_ROSTER_LIST_WALL_S: float = 20.0
+# A real list carries hundreds of ids (468 on 2026-12-14). Fewer than this, or none of the configured
+# slugs on it, is a partial or foreign answer, and swapping on it would trade working slots for worse ones.
+FREE_ROSTER_MIN_LISTED_IDS: int = 100
 # Text in, text out: none needs the model's own web search. Receipt: docs/constants.md "support_model_route".
 FREE_ROUTABLE_SUPPORT_ROLES: frozenset[str] = frozenset(
     {

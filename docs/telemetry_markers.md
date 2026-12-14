@@ -77,8 +77,8 @@ incidents behind the design.
 | `ONLY_POSTS` | `cli.py:_tournament_source` | The `--only-posts` smoke filter, one line per run that set it. |
 | `TRANSIENT_NETWORK_SKIP` | `cli.py:_skip_run_for_transient_network` | A run skipped (exit 0) because DNS, connect or a timeout failed in the identity preflight or the question fetch. |
 | `FREE_ROSTER_SWAP` | `free_roster.py:check_free_roster` | Run-start WARNING: a configured `:free` slug is missing from OpenRouter's public model list and runs as a listed stand-in (or `none`). Alertable: the Kira scheduler shows AMBER. |
-| `FREE_ROSTER_CHECK` | `free_roster.py:check_free_roster` | Run-start: whether the free-roster check read the model list (`ok`) or kept the configured roster (`unavailable`). |
-| `RESEARCH_PRIMARY` | `research/orchestrator.py:_log_primary_outcome` | Per question: the primary research provider's status. A run of `errored` is "research down" (AMBER on Kira). |
+| `FREE_ROSTER_CHECK` | `free_roster.py:check_free_roster` | Run-start: whether the free-roster check read the model list (`ok`) or kept the configured roster (`unavailable`, `implausible`). |
+| `RESEARCH_PRIMARY` | `research/orchestrator.py:_log_primary_outcome` | Per question: the primary research provider's status. A run with no `ok` or `inactive` is "research down" (AMBER on Kira). |
 | `RESEARCH_FALLBACK_SKIPPED` | `research/orchestrator.py:_attempt_research_fallback` | Per question: AskNews failed and the paid fallback was skipped because the free tier (zero-credit posture) is on. |
 | `QUESTION_CAP_FORFEIT` | `forecaster.py:forecast_questions` | The `max_questions_per_run` cap. |
 | `SKIP_GUARD_UNREADABLE` | `forecaster.py:_drop_questions_with_unreadable_forecast_history` | Per-question WARNING: the re-spend guard could not read `my_forecasts`, so the question was dropped rather than treated as never forecast. |
@@ -1187,8 +1187,10 @@ on 2026-10-20) and the bot published on one model for eight weeks.
 ### FREE_ROSTER_CHECK
 
 The run-start check's outcome: `status=ok listed=<ids on the list> checked=<slugs checked> swaps=<n>`, or
-`status=unavailable error=<class>` when the list could not be read, in which case the configured roster
-runs unchanged and the scheduler keeps its last known swaps. Not emitted at all on a funded run (no free
+`status=unavailable error=<class>` when the list could not be read (any exception, or `TimeoutError` past
+`FREE_ROSTER_LIST_WALL_S`), or `status=implausible listed=<n> checked=<n> swaps=0` when the list read but
+is too short to be OpenRouter's or carries none of the configured slugs. In both cases the configured
+roster runs unchanged and the scheduler keeps its last known swaps. Not emitted at all on a funded run (no free
 role, no list read).
 
 ### RESEARCH_PRIMARY
@@ -1196,8 +1198,8 @@ role, no list read).
 Per question, the primary research provider's `ProviderResult.status` (`ok`, `fallback`, `empty`,
 `errored`, `inactive`, `deadline`), from `research/orchestrator.py:_log_primary_outcome` beside the
 provider-diagnostics block. Not emitted when no primary was selected, or on a cached-research hit. The
-Kira scheduler calls a run whose every line is `errored` "research down" and reports AMBER until a run
-shows the primary answering again (docs/KIRA-SETUP.md "Run quality").
+Kira scheduler calls a run whose every line is neither `ok` nor `inactive` "research down" and reports
+AMBER until a run shows the primary answering again (docs/KIRA-SETUP.md "Run quality").
 
 ### RESEARCH_FALLBACK_SKIPPED
 

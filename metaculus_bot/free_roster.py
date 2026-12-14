@@ -15,7 +15,9 @@ into an AMBER status until the roster in code is fixed. When no listed fallback 
 is kept (it fails on its own, as before) and the marker says ``replacement=none``.
 
 A failed list read changes nothing: the configured roster runs exactly as it did before this module
-existed, and ``FREE_ROSTER_CHECK: status=unavailable`` says so. A listed slug can still refuse every
+existed, and ``FREE_ROSTER_CHECK: status=unavailable`` says so. Nor does an implausible one (no more
+than ``FREE_ROSTER_MIN_LISTED_IDS`` ids, or none of the configured slugs on it):
+``status=implausible``, because a partial list would swap working slots for fallbacks known to be worse. A listed slug can still refuse every
 call (inkling:free answered 403 while listed, 2026-10-05); the list cannot see that, which is why the
 scheduler's survival streak exists beside this check.
 """
@@ -23,12 +25,18 @@ scheduler's survival streak exists beside this check.
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import httpx
 
-from metaculus_bot.constants import FREE_ROSTER_LIST_TIMEOUT_S, OPENROUTER_MODELS_URL
+from metaculus_bot.constants import (
+    FREE_ROSTER_LIST_TIMEOUT_S,
+    FREE_ROSTER_LIST_WALL_S,
+    FREE_ROSTER_MIN_LISTED_IDS,
+    OPENROUTER_MODELS_URL,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +80,39 @@ def fetch_served_model_ids(*, timeout: float = FREE_ROSTER_LIST_TIMEOUT_S) -> fr
     return ids
 
 
+def _within_wall_clock[T](fn: Callable[[], T], wall_s: float) -> T:
+    """``fn()``, or ``TimeoutError`` once ``wall_s`` has passed, whatever ``fn`` is stuck in.
+
+    httpx's timeout bounds each operation, not the read: a body trickling in one byte per read, or a
+    blocking DNS lookup (which no httpx timeout covers), can hold a run far longer. The call runs in a
+    daemon thread that is abandoned on timeout; it holds no lock and writes nothing, so leaving it costs
+    one idle socket until the process exits.
+    """
+    outcome: dict[str, T] = {}
+    failure: list[BaseException] = []
+
+    def _run() -> None:
+        try:
+            outcome["value"] = fn()
+        except BaseException as exc:  # noqa: BLE001  # HARNESS-SCAN-EXEMPT-broad-except  # handed to the caller's thread, re-raised there
+            failure.append(exc)
+
+    worker = threading.Thread(target=_run, name="free-roster-list", daemon=True)
+    worker.start()
+    worker.join(wall_s)
+    if worker.is_alive():
+        raise TimeoutError(f"model list read exceeded {wall_s:.0f}s")
+    if failure:
+        raise failure[0]
+    return outcome["value"]
+
+
+def _implausible(roles: Sequence[FreeRole], served: frozenset[str]) -> bool:
+    """A list too short to be OpenRouter's, or one carrying none of the configured slugs."""
+    configured = [slug for role in roles for slug in role.configured]
+    return len(served) <= FREE_ROSTER_MIN_LISTED_IDS or not any(_listed_id(slug) in served for slug in configured)
+
+
 def plan_swaps(role: FreeRole, served: frozenset[str]) -> list[FreeSlugSwap]:
     """The swaps one role needs against ``served``: pure, so the choice is testable without a network."""
     in_use = {slug for slug in role.configured if _listed_id(slug) in served}
@@ -113,9 +154,16 @@ def check_free_roster(
         return []
     try:
         # Late-bound so a test patches the module attribute; the default reads the live list.
-        served = (fetch or fetch_served_model_ids)()
-    except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+        served = _within_wall_clock(fetch or fetch_served_model_ids, FREE_ROSTER_LIST_WALL_S)
+    except Exception as exc:  # noqa: BLE001  # HARNESS-SCAN-EXEMPT-broad-except  # any failure to read the list keeps the configured roster, never ends the run
         logger.warning("FREE_ROSTER_CHECK: status=unavailable error=%s", type(exc).__name__)
+        return []
+    if _implausible(roles, served):
+        logger.warning(
+            "FREE_ROSTER_CHECK: status=implausible listed=%d checked=%d swaps=0",
+            len(served),
+            sum(len(role.configured) for role in roles),
+        )
         return []
     swaps = [swap for role in roles for swap in plan_swaps(role, served)]
     for swap in swaps:

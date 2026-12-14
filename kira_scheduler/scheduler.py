@@ -55,6 +55,12 @@ BLIP_HOST_HINT = "check the connection, or check the configured host (METACULUS_
 # while every run said green.
 LOW_SURVIVAL_AMBER_STREAK = 3
 HEALTHY_SURVIVAL = (2, 3)  # survived/configured at or above this fraction is a healthy question
+# The primary research provider answered (``ok``) or is off by design (``inactive``, AskNews off-season).
+# Anything else on every question of a run (errored, deadline, empty, fallback) is research down.
+RESEARCH_UP_STATUSES = frozenset({"ok", "inactive"})
+# Summary order: what can newly go wrong first, so a fresh reason is never hidden behind a standing one
+# (research_down stays on for as long as the AskNews wallet is empty).
+_REASON_ORDER = ("survival", "roster", "research")
 
 CommandFor = Callable[[Workflow], list[str]]
 
@@ -473,24 +479,32 @@ class Scheduler:
             state["low_survival_streak"] = int(state.get("low_survival_streak", 0)) + 1 if low else 0
             state["last_survival"] = f"{survived}/{configured}"
         if quality["primary"]:
-            down = all(status == "errored" for _, status in quality["primary"])
+            down = all(status not in RESEARCH_UP_STATUSES for _, status in quality["primary"])
             state["research_down"] = down
             state["research_down_provider"] = quality["primary"][-1][0] if down else None
+            state["research_down_statuses"] = (
+                "/".join(sorted({status for _, status in quality["primary"]})) if down else None
+            )
         if quality["roster_checked"]:
             state["roster_swaps"] = list(quality["roster_swaps"])
 
-    def _quality_reasons(self, wf: Workflow) -> list[str]:
-        """Why this workflow's runs are worse than they look: each reason alone makes it AMBER."""
+    def _keyed_reasons(self, wf: Workflow) -> list[tuple[str, str]]:
+        """``(kind, text)`` for each reason this workflow's runs are worse than they look, in
+        ``_REASON_ORDER``; each reason alone makes it AMBER."""
         state = self._wstate(wf)
-        reasons: list[str] = []
+        reasons: list[tuple[str, str]] = []
         streak = int(state.get("low_survival_streak", 0))
         if streak >= LOW_SURVIVAL_AMBER_STREAK:
-            reasons.append(f"forecasters {state.get('last_survival')} on {streak} questions in a row")
-        if state.get("research_down"):
-            reasons.append(f"research down ({state.get('research_down_provider')} errored all run)")
+            reasons.append(("survival", f"forecasters {state.get('last_survival')} on {streak} questions in a row"))
         if state.get("roster_swaps"):
-            reasons.append(f"free roster swapped {','.join(state['roster_swaps'])}")
+            reasons.append(("roster", f"free roster swapped {','.join(state['roster_swaps'])}"))
+        if state.get("research_down"):
+            statuses = state.get("research_down_statuses") or "errored"
+            reasons.append(("research", f"research down ({state.get('research_down_provider')} {statuses} all run)"))
         return reasons
+
+    def _quality_reasons(self, wf: Workflow) -> list[str]:
+        return [text for _, text in self._keyed_reasons(wf)]
 
     def _kill_orphans(self) -> None:
         """A run left behind by a scheduler that died hard is killed, so two never overlap."""
@@ -645,7 +659,14 @@ class Scheduler:
         health = self._program_health()
         if health not in ("amber", "red"):
             return ""
-        reasons = [f"{wf.name} {reason}" for wf in self._live_workflows() for reason in self._quality_reasons(wf)]
+        # Ordered by kind across workflows, and one line per identical reason naming every workflow it
+        # holds for, so a standing research outage takes one slot, last, and never hides a new reason.
+        grouped: dict[tuple[str, str], list[str]] = {}
+        for wf in self._live_workflows():
+            for kind, text in self._keyed_reasons(wf):
+                grouped.setdefault((kind, text), []).append(wf.name)
+        ordered = sorted(grouped.items(), key=lambda item: _REASON_ORDER.index(item[0][0]))
+        reasons = [f"{'+'.join(names)} {text}" for (_, text), names in ordered]
         return f"{health.upper()}: " + ("; ".join(reasons) + ". " if reasons else "")
 
     def _summary(self, now: datetime, *, stopped: bool) -> str:

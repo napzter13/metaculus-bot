@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from test_kira_scheduler_runtime import _OK_LINE, _ONLY_TOURNAMENT, _make, _settle, _status, _t
 
 from kira_scheduler import store
@@ -114,6 +115,55 @@ class TestResearchDown:
         assert _status(sched)["health"] == "green"
         held = _walk(tmp_path / "held", [[_primary(1, "errored")], [], []])
         assert _status(held)["health"] == "amber"
+
+    def test_a_deadline_on_every_question_is_down_too(self, tmp_path: Path) -> None:
+        sched = _walk(tmp_path, [[_primary(1, "deadline"), _primary(2, "errored")]])
+        assert _view(sched)["research_down"] is True
+        assert "research down (asknews deadline/errored all run)" in _status(sched)["summary"]
+
+    @pytest.mark.parametrize("status", ["empty", "fallback", "deadline"])
+    def test_every_status_but_ok_and_inactive_is_down(self, tmp_path: Path, status: str) -> None:
+        assert _view(_walk(tmp_path, [[_primary(1, status)]]))["research_down"] is True
+
+    def test_inactive_is_off_by_design_not_down(self, tmp_path: Path) -> None:
+        sched = _walk(tmp_path, [[_primary(1, "inactive"), _primary(2, "inactive")]])
+        assert _view(sched)["research_down"] is False
+        assert _status(sched)["health"] == "green"
+
+
+class TestANewReasonIsNeverBuriedBehindAStandingOne:
+    """research_down stays on for as long as the AskNews wallet is empty, so it must not be the first thing a
+    reader sees when a forecaster slot dies or the roster swaps: those go first, the standing outage last."""
+
+    def test_low_survival_after_research_down_leads_the_summary(self, tmp_path: Path) -> None:
+        sched = _walk(
+            tmp_path,
+            [[_primary(1, "errored")], [_survived(1, 1), _survived(2, 1), _survived(3, 1), _primary(2, "errored")]],
+        )
+        summary = _status(sched)["summary"]
+        assert summary.startswith("AMBER: tournament forecasters 1/3 on 3 questions in a row; "), summary
+        assert summary.index("forecasters 1/3") < summary.index("research down")
+
+    def test_a_roster_swap_leads_too(self, tmp_path: Path) -> None:
+        sched = _walk(tmp_path, [[_primary(1, "errored")], [_SWAP, _CHECK_OK]])
+        assert _status(sched)["summary"].startswith("AMBER: tournament free roster swapped qwen3.8-27b->glm-5.3; ")
+
+    def test_one_research_outage_across_workflows_takes_one_slot_last(self, tmp_path: Path) -> None:
+        sched = _make(tmp_path, environ={"WORKFLOW_MANTIC_ENABLED": "false"})
+        sched.startup(_t(10, 3, 30))
+        down = {"research_down": True, "research_down_provider": "asknews", "research_down_statuses": "errored"}
+        sched._state["workflows"]["tournament"] = {**down, "last_rc": 0}
+        sched._state["workflows"]["minibench"] = {
+            **down,
+            "last_rc": 0,
+            "low_survival_streak": 4,
+            "last_survival": "1/3",
+        }
+        summary = sched.status(_t(10, 4))["summary"]
+        assert summary.startswith(
+            "AMBER: minibench forecasters 1/3 on 4 questions in a row; "
+            "tournament+minibench research down (asknews errored all run). "
+        ), summary
 
 
 class TestRosterSwap:

@@ -627,7 +627,7 @@ MARKER_SPECS: list[MarkerSpec] = [
     ),
     MarkerSpec(
         "research_primary",
-        # Why: per-question primary outcome; a run of errored is research down. Receipt: docs/telemetry_markers.md "RESEARCH_PRIMARY".
+        # Why: per-question primary outcome; a run with no ok/inactive is research down. Receipt: docs/telemetry_markers.md "RESEARCH_PRIMARY".
         re.compile(
             r"RESEARCH_PRIMARY:\s*question=(?P<question>\S+)\s+provider=(?P<provider>\S+)\s+status=(?P<status>\S+)"
         ),

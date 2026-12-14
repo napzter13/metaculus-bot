@@ -205,12 +205,11 @@ _FREE_TIER_FORECASTER_SLOTS: list[tuple[str, dict[str, Any]]] = [
 ]
 # Ordered stand-ins for a slot the public model list no longer carries (free_roster.check_free_roster),
 # in order of the same 2026-12-14 probe: nemotron-3.5-lightning forecast cleanly (97 s, rung=block,
-# 65,536-token cap); glm-5.3 answered 429 upstream; flint-v1.1 ran into the 600 s wall. A slot that may
-# fail beats one that certainly does, so the last two stay, behind the one that passed.
+# 65,536-token cap); glm-5.3 answered 429 upstream twice, so it is last. recursive/flint-v1.1 is NOT here:
+# it ran into the 600 s wall, and a slot that holds the fan-out to its deadline costs every survivor time.
 _FREE_TIER_FORECASTER_FALLBACKS: tuple[str, ...] = (
     "openrouter/nvidia/nemotron-3.5-lightning:free",
     "openrouter/z-ai/glm-5.3:free",
-    "openrouter/recursive/flint-v1.1:free",
 )
 
 
