@@ -23,9 +23,15 @@ from forecasting_tools.data_models.numeric_report import DatePercentile, Percent
 from pydantic import BaseModel, field_validator
 
 from metaculus_bot.constants import (
+    FT_RETRY_WAIT_MAX_S,
+    FT_RETRY_WAIT_MIN_S,
+    FT_RETRY_WAIT_MULTIPLIER_S,
+    FT_STRUCTURE_OUTPUT_RETRY_SLEEP_S,
+    FT_STRUCTURE_OUTPUT_TRIES,
     STRUCTURED_PARSE_CONSTRAINED_TIMEOUT_S,
-    STRUCTURED_PARSE_FALLBACK_RESERVE_S,
+    STRUCTURED_PARSE_FAILED_TRY_S,
     STRUCTURED_PARSE_MIN_CONSTRAINED_S,
+    STRUCTURED_PARSE_PLAIN_CALL_S,
 )
 from metaculus_bot.fallback_openrouter import build_llm_with_openrouter_fallback
 from metaculus_bot.numeric.date_axis import parse_forecast_date
@@ -52,12 +58,35 @@ def parse_deadline(deadline: float) -> Iterator[None]:
         _PARSE_DEADLINE.reset(token)
 
 
-def _constrained_budget() -> float | None:
+def retry_backoff_ceiling_s(allowed_tries: int) -> float:
+    """The longest one ``GeneralLlm.invoke`` can sleep between its ``allowed_tries`` tries (forecasting-tools)."""
+    return sum(
+        max(FT_RETRY_WAIT_MIN_S, min(FT_RETRY_WAIT_MULTIPLIER_S * 2 ** (attempt - 1), FT_RETRY_WAIT_MAX_S))
+        for attempt in range(1, allowed_tries)
+    )
+
+
+def plain_parse_reserve_s(parser_llm: GeneralLlm) -> float:
+    """What the plain parse needs to land after a 429 storm: ``structure_output``'s tries, each a parser invoke
+    whose every try fails fast with the worst backoff, then one successful call. A free parser
+    (``FreeSupportLlm``) carries a stand-in it retries a 429 on with the same ``allowed_tries``, so each invoke
+    runs its ladder twice. Live 2026-12-14, four parses the parser and its stand-in both refused took 119 to
+    130 s, the mean of this ladder (docs/value_extraction.md "The deadline cap")."""
+    legs = 2 if getattr(parser_llm, "alternate_model", None) is not None else 1
+    tries = parser_llm.allowed_tries
+    ladder = retry_backoff_ceiling_s(tries) + tries * STRUCTURED_PARSE_FAILED_TRY_S
+    outer = (
+        FT_STRUCTURE_OUTPUT_TRIES * legs * ladder + (FT_STRUCTURE_OUTPUT_TRIES - 1) * FT_STRUCTURE_OUTPUT_RETRY_SLEEP_S
+    )
+    return outer + STRUCTURED_PARSE_PLAIN_CALL_S
+
+
+def _constrained_budget(parser_llm: GeneralLlm) -> float | None:
     """Seconds for the constrained call, or None to skip it: the plain parse needs the time left."""
     deadline = _PARSE_DEADLINE.get()
     if deadline is None:
         return STRUCTURED_PARSE_CONSTRAINED_TIMEOUT_S
-    room = deadline - time.monotonic() - STRUCTURED_PARSE_FALLBACK_RESERVE_S
+    room = deadline - time.monotonic() - plain_parse_reserve_s(parser_llm)
     if room < STRUCTURED_PARSE_MIN_CONSTRAINED_S:
         return None
     return min(STRUCTURED_PARSE_CONSTRAINED_TIMEOUT_S, room)
@@ -207,7 +236,7 @@ async def parse_structured[T](
     schema_model: type[BaseModel] = output_type if wrapper is None else wrapper[0]  # type: ignore[assignment]
 
     # --- Primary path: constrained json_schema, inside what the forecaster's deadline leaves ---
-    budget = _constrained_budget()
+    budget = _constrained_budget(parser_llm)
     if budget is None:
         logger.info("Constrained parse skipped: too little time left before the deadline; using structure_output")
     else:

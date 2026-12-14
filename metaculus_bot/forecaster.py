@@ -39,10 +39,12 @@ from metaculus_bot.constants import (
     CONDITIONAL_STACKING_NUMERIC_NORMALIZED_THRESHOLD,
     DEFAULT_MAX_CONCURRENT_RESEARCH,
     FORECASTER_SOFT_DEADLINE,
+    FREE_TIER_STANDBY_SOFT_DEADLINE_S,
     MIN_FORECASTERS_TO_PUBLISH,
     PER_QUESTION_WALL_CLOCK_DEADLINE,
     TIME_BUDGET_MIN_VIABLE_S,
     TS_ANCHOR_CHART_ENABLED_ENV,
+    WALL_CLOCK_STACKING_MIN_BUDGET,
     env_flag_enabled,
 )
 from metaculus_bot.degradation_counters import (
@@ -100,6 +102,11 @@ logger = logging.getLogger(__name__)
 _CLOSE_TIME_MAX = datetime.max.replace(tzinfo=UTC)
 
 load_environment()
+
+
+def _ended_in_exception(task: asyncio.Task[Any]) -> bool:
+    """A finished forecaster task that dropped out: raised (soft deadline included) rather than answered."""
+    return not task.cancelled() and task.exception() is not None
 
 
 def _forecast_history_is_readable(question: MetaculusQuestion) -> bool:
@@ -166,6 +173,8 @@ class TemplateForecaster(CompactLoggingForecastBot):
         )
 
         self._forecaster_llms: list[GeneralLlm] = setup.forecaster_llms
+        # Free tier only: started for a question once one of _forecaster_llms has dropped out of it.
+        self._standby_forecaster_llm: GeneralLlm | None = setup.standby_forecaster_llm
         self._analyzer_llm: GeneralLlm | None = setup.analyzer_llm
         normalized_llms: dict[str, str | GeneralLlm] = setup.normalized_llms
         predictions_per_research_report = setup.predictions_per_report
@@ -544,6 +553,8 @@ class TemplateForecaster(CompactLoggingForecastBot):
         coros: list[Coroutine[Any, Any, ReasonedPrediction[Any]]],
         qid_for_log: int,
         time_budget: QuestionTimeBudget,
+        *,
+        standby: Callable[[], Coroutine[Any, Any, ReasonedPrediction[Any]]] | None = None,
     ) -> tuple[list[ReasonedPrediction[PredictionTypes]], list[str], ExceptionGroup | None]:
         """Run forecaster coroutines concurrently with a wall-clock cap.
 
@@ -556,6 +567,11 @@ class TemplateForecaster(CompactLoggingForecastBot):
         Mirrors ``_gather_results_and_exceptions`` return shape so callers
         treat it identically. Tests can patch this method directly to inject
         a synthetic prediction list without spinning up real tasks.
+
+        ``standby`` builds the standby forecaster's coroutine (the free tier's, see
+        docs/constants.md "FREE_TIER_STANDBY_FORECASTER_MODEL"): it is started once, the first
+        time a roster task ends in an exception, while the budget still holds the standby's
+        deadline plus the stacking minimum, and it then runs under the same wall as the rest.
         """
         # coros are built from self._forecaster_llms in order, so idx names the model; "unknown" only if they desync.
         tasks: list[asyncio.Task[Any]] = []
@@ -564,10 +580,11 @@ class TemplateForecaster(CompactLoggingForecastBot):
             task = asyncio.create_task(coro, name=f"forecaster:{idx}:q{qid_for_log}")
             tasks.append(task)
             task_model[task] = self._forecaster_llms[idx].model if idx < len(self._forecaster_llms) else "unknown"
+        done_set, pending_set = await self._wait_for_roster(
+            tasks, task_model, qid_for_log, time_budget, standby=standby
+        )
         n_total = len(tasks)
         remaining = time_budget.remaining_s()
-        wait_timeout = max(0.0, remaining)
-        done_set, pending_set = await asyncio.wait(tasks, timeout=wait_timeout, return_when=asyncio.ALL_COMPLETED)
         if pending_set:
             for pending in pending_set:
                 pending.cancel()
@@ -612,6 +629,90 @@ class TemplateForecaster(CompactLoggingForecastBot):
             ExceptionGroup(f"Errors: {errors}", cast(list[Exception], exceptions)) if exceptions else None
         )
         return valid_predictions, errors, exception_group
+
+    async def _wait_for_roster(
+        self,
+        tasks: list[asyncio.Task[Any]],
+        task_model: dict[asyncio.Task[Any], str],
+        qid_for_log: int,
+        time_budget: QuestionTimeBudget,
+        *,
+        standby: Callable[[], Coroutine[Any, Any, ReasonedPrediction[Any]]] | None,
+    ) -> tuple[set[asyncio.Task[Any]], set[asyncio.Task[Any]]]:
+        """Wait for every task or the wall; start the standby (appended to ``tasks``) on the first drop."""
+        done_set: set[asyncio.Task[Any]] = set()
+        pending_set: set[asyncio.Task[Any]] = set(tasks)
+        while pending_set:
+            done, pending_set = await asyncio.wait(
+                pending_set, timeout=max(0.0, time_budget.remaining_s()), return_when=asyncio.FIRST_COMPLETED
+            )
+            if not done:
+                break  # the wall: the caller cancels whatever is still pending
+            done_set |= done
+            dropped = next(
+                (task for task in sorted(done, key=asyncio.Task.get_name) if _ended_in_exception(task)), None
+            )
+            if standby is not None and dropped is not None:
+                standby_task = self._start_standby(
+                    standby, dropped=dropped, task_model=task_model, qid=qid_for_log, time_budget=time_budget
+                )
+                if standby_task is not None:
+                    tasks.append(standby_task)
+                    pending_set.add(standby_task)
+                standby = None  # once per question, started or not
+        return done_set, pending_set
+
+    def _standby_kwargs(
+        self, question: MetaculusQuestion, research: str, *, qid: int, chart_b64: str | None
+    ) -> dict[str, Callable[[], Coroutine[Any, Any, ReasonedPrediction[Any]]]]:
+        """The gather's ``standby`` (its own shorter soft deadline), or nothing without a standby model.
+
+        Nothing rather than None, so a gather replaced by the three-argument shape (tests) still fits.
+        """
+        standby_llm = self._standby_forecaster_llm
+        if standby_llm is None:
+            return {}
+        return {
+            "standby": lambda: self._forecaster_with_soft_deadline(
+                question,
+                research,
+                standby_llm,
+                qid=qid,
+                chart_b64=chart_b64,
+                soft_deadline_s=FREE_TIER_STANDBY_SOFT_DEADLINE_S,
+            )
+        }
+
+    def _start_standby(
+        self,
+        standby: Callable[[], Coroutine[Any, Any, ReasonedPrediction[Any]]],
+        *,
+        dropped: asyncio.Task[Any],
+        task_model: dict[asyncio.Task[Any], str],
+        qid: int,
+        time_budget: QuestionTimeBudget,
+    ) -> asyncio.Task[Any] | None:
+        """Start the standby for a question a roster task dropped out of, unless the budget cannot hold it."""
+        standby_model = self._standby_forecaster_llm.model if self._standby_forecaster_llm is not None else "unknown"
+        dropped_model = task_model.get(dropped, "unknown")
+        needed = FREE_TIER_STANDBY_SOFT_DEADLINE_S + WALL_CLOCK_STACKING_MIN_BUDGET
+        if time_budget.remaining_s() < needed:
+            logger.warning(
+                "FORECASTER_STANDBY: question=%s dropped=%s standby=%s action=skipped reason=budget",
+                qid,
+                dropped_model,
+                standby_model,
+            )
+            return None
+        logger.info(
+            "FORECASTER_STANDBY: question=%s dropped=%s standby=%s action=started reason=drop",
+            qid,
+            dropped_model,
+            standby_model,
+        )
+        task = asyncio.create_task(standby(), name=f"forecaster:standby:q{qid}")
+        task_model[task] = standby_model
+        return task
 
     async def _run_individual_question(self, question: MetaculusQuestion) -> ForecastReport:
         """Run the base per-question pipeline, then log the close-margin marker on submit.
@@ -699,7 +800,12 @@ class TemplateForecaster(CompactLoggingForecastBot):
                 valid_predictions,
                 errors,
                 exception_group,
-            ) = await self._gather_predictions_with_wall_clock(tasks, qid_for_log, time_budget)
+            ) = await self._gather_predictions_with_wall_clock(
+                tasks,
+                qid_for_log,
+                time_budget,
+                **self._standby_kwargs(question, research, qid=qid_for_log, chart_b64=chart_b64),
+            )
         if errors:
             logger.warning(f"Encountered errors while predicting: {errors}")
 
@@ -828,8 +934,9 @@ class TemplateForecaster(CompactLoggingForecastBot):
         *,
         qid: int | None,
         chart_b64: str | None = None,
+        soft_deadline_s: float | None = None,
     ) -> ReasonedPrediction[PredictionTypes]:
-        """Run a single forecaster with FORECASTER_SOFT_DEADLINE.
+        """Run a single forecaster with FORECASTER_SOFT_DEADLINE (``soft_deadline_s``; the standby's is shorter).
 
         Why the deadline: a single stuck forecaster used to be able to hold a
         question for REASONING_MODEL_CONFIG's litellm timeout times its
@@ -848,12 +955,14 @@ class TemplateForecaster(CompactLoggingForecastBot):
         ``_research_and_make_predictions``) is handed to the LLM salvage parse
         (``structured_parse.parse_deadline``), which caps its constrained call so its plain parse still fits.
         """
+        if soft_deadline_s is None:
+            soft_deadline_s = FORECASTER_SOFT_DEADLINE  # read per call, so a patched module constant holds
         start = time.monotonic()
         try:
-            with parse_deadline(start + FORECASTER_SOFT_DEADLINE):  # narrows an outer one; wait_for's task copies it
+            with parse_deadline(start + soft_deadline_s):  # narrows an outer one; wait_for's task copies it
                 return await asyncio.wait_for(
                     self._make_prediction(question, research, llm, chart_b64),
-                    timeout=FORECASTER_SOFT_DEADLINE,
+                    timeout=soft_deadline_s,
                 )
         except TimeoutError:
             elapsed = time.monotonic() - start
@@ -862,7 +971,7 @@ class TemplateForecaster(CompactLoggingForecastBot):
                 "SOFT_DEADLINE: forecaster model=%s qid=%s exceeded %ds (elapsed=%.0fs); dropping this forecaster",
                 llm.model,
                 qid,
-                FORECASTER_SOFT_DEADLINE,
+                soft_deadline_s,
                 elapsed,
             )
             raise

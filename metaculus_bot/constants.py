@@ -304,14 +304,23 @@ FREE_TIER_FORECASTER_MODELS: tuple[str, ...] = (
     "openrouter/meta/muse-ember-1.1:free",
     "openrouter/nvidia/nemotron-3.5-super-vl:free",
 )
+# The free tier's standby forecaster: started for a question only once one of the three slots has dropped
+# (an error, or FORECASTER_SOFT_DEADLINE), so the median stays a median of three. nemotron-3.5-lightning forecast
+# cleanly in 97 s in the 2026-12-14 probe. It counts as a live forecaster slug, so no support role runs on it,
+# and it has no fallback: delisted, or already running as a healed slot, there is simply no standby.
+# Receipt: docs/constants.md "FREE_TIER_STANDBY_FORECASTER_MODEL".
+FREE_TIER_STANDBY_FORECASTER_MODEL: str = "openrouter/nvidia/nemotron-3.5-lightning:free"
+# The standby's own soft deadline, three times its probe latency: it starts after a slot already took up to
+# FORECASTER_SOFT_DEADLINE, so it must not take as long again. It starts only while the question still has this
+# plus WALL_CLOCK_STACKING_MIN_BUDGET left. Receipt: docs/constants.md "FREE_TIER_STANDBY_FORECASTER_MODEL".
+FREE_TIER_STANDBY_SOFT_DEADLINE_S: int = 300
 # The repo's own bake-off-winning free extractor; 262k window, 32k output. Receipt: "support_model_route".
 FREE_TIER_SUPPORT_MODEL: str = "openrouter/google/gemma-4-31b-it:free"
 # Ordered stand-ins when the public model list drops FREE_TIER_SUPPORT_MODEL (support roles and the free
-# parser alike), each capping completions at or above UTILITY_MODEL_CONFIG's 32k. lightning first: it
-# forecast cleanly in the 2026-12-14 probe; gemma-4-26b lost the parser bake-off (nulls) but beats a dead
-# slug. Receipt: docs/constants.md "Self-healing free roster".
+# parser alike), each capping completions at or above UTILITY_MODEL_CONFIG's 32k. gemma-4-26b lost the parser
+# bake-off (nulls) but beats a dead slug. nemotron-3.5-lightning is no longer here: it is the standby
+# forecaster (FREE_TIER_STANDBY_FORECASTER_MODEL). Receipt: docs/constants.md "Self-healing free roster".
 FREE_TIER_SUPPORT_MODEL_FALLBACKS: tuple[str, ...] = (
-    "openrouter/nvidia/nemotron-3.5-lightning:free",
     "openrouter/google/gemma-4-26b-a4b-it:free",
     "openrouter/z-ai/glm-5.3:free",
 )
@@ -779,13 +788,31 @@ FORECASTER_SOFT_DEADLINE: int = 600
 # The LLM salvage parse (structured_parse.parse_structured) runs inside the forecaster's own deadline, the
 # earlier of FORECASTER_SOFT_DEADLINE and the question's close-aware wall. Its constrained call is capped so
 # the plain parse after it still fits: it gets at most STRUCTURED_PARSE_CONSTRAINED_TIMEOUT_S, never more than
-# the time left minus STRUCTURED_PARSE_FALLBACK_RESERVE_S, and is skipped below
-# STRUCTURED_PARSE_MIN_CONSTRAINED_S, so a near-close question goes straight to the plain parse instead of
-# losing the forecaster to the deadline (review of 5438c41: on the free route the constrained call became a
-# real model call where it used to 404 at once). Receipt: docs/value_extraction.md "The LLM salvage rung".
+# the time left minus the plain parse's reserve, and is skipped below STRUCTURED_PARSE_MIN_CONSTRAINED_S, so a
+# near-close question goes straight to the plain parse instead of losing the forecaster to the deadline (review
+# of 5438c41: on the free route the constrained call became a real model call where it used to 404 at once).
+# The reserve is computed from the parser the call gets (structured_parse.plain_parse_reserve_s): structure_output's
+# own tries, each running the parser's allowed_tries under forecasting-tools' backoff and once more on a 429
+# stand-in, a fast 429 per failed try, then one successful call (review of ac4b9c6). Receipt:
+# docs/value_extraction.md "The deadline cap".
 STRUCTURED_PARSE_CONSTRAINED_TIMEOUT_S: float = 90.0
-STRUCTURED_PARSE_FALLBACK_RESERVE_S: float = 60.0
 STRUCTURED_PARSE_MIN_CONSTRAINED_S: float = 15.0
+# forecasting-tools' RetryableModel waits uniform(min, clamp(multiplier * 2**(k-1), min, max)) seconds before
+# try k+1 (tenacity wait_random_exponential(exp_base=2, multiplier=10, min=5, max=60)); the worst case is the
+# clamp. Mirrored here because ft hardcodes it; tests/test_structured_parse.py pins it against ft's own retry.
+FT_RETRY_WAIT_MULTIPLIER_S: float = 10.0
+FT_RETRY_WAIT_MIN_S: float = 5.0
+FT_RETRY_WAIT_MAX_S: float = 60.0
+# forecasting_tools.structure_output's own tries (its allowed_tries default; parse_structured passes none), each a
+# whole parser invoke, 1 s apart (util.misc.try_function_till_tries_run_out). Pinned by the same tests.
+FT_STRUCTURE_OUTPUT_TRIES: int = 3
+FT_STRUCTURE_OUTPUT_RETRY_SLEEP_S: float = 1.0
+# A failed try that is a 429 answers fast: 0.5 to 0.8 s on every free 429 probed 2026-12-14 (glm-5.3, glm-latest).
+STRUCTURED_PARSE_FAILED_TRY_S: float = 1.0
+# One successful plain-parse call. Its bound from the one live success (2026-12-14, free parser): 74.4 s in all,
+# after two 429 hand-offs to the stand-in, so at least two failed parser ladders and one failed stand-in ladder
+# (3 x 10 s of minimum backoff) and one 1 s outer sleep came first: the call itself took at most ~43 s.
+STRUCTURED_PARSE_PLAIN_CALL_S: float = 45.0
 
 # 1 since 2026-07-20; drops stay CI-visible. Receipt: docs/constants.md "MIN_FORECASTERS_TO_PUBLISH".
 MIN_FORECASTERS_TO_PUBLISH: int = 1

@@ -228,7 +228,9 @@ fallback list that IS listed and not already running: `_FREE_TIER_FORECASTER_FAL
 every plain free support role (one slug today, checked once as `support`), and
 `FREE_TIER_STRUCTURED_SUPPORT_MODEL_FALLBACKS` for the strict-schema roles (`structured_support`, see
 "support_model_route"). A swap is kept per role: glm-5.3 is both a forecaster fallback and the structured
-support model, and each role heals from its own list. Each swap logs the alertable
+support model, and each role heals from its own list. The standby forecaster
+(`FREE_TIER_STANDBY_FORECASTER_MODEL`) is checked as its own role, `forecaster_standby`, with no fallbacks:
+delisted, it logs a swap to `none` and the run goes without a standby. Each swap logs the alertable
 `FREE_ROSTER_SWAP` marker, which keeps the Kira status AMBER until the roster in code is fixed; with no
 listed fallback left the slot stays as configured and the marker says `replacement=none`. The run's
 forecasters, parser, summarizer and crux analyzer are rebuilt after the check
@@ -258,7 +260,7 @@ personal key, because a Google-served `:free` slug on the donated key answers 40
 2026-09-28 for the napzter13 fork.
 
 No support or schema role ever runs on a slug a live free forecaster runs on (`FREE_TIER_FORECASTER_MODELS`
-after the run-start swaps): a helper call there spends the per-model upstream rate limit the forecasters
+after the run-start swaps, and the standby `FREE_TIER_STANDBY_FORECASTER_MODEL` when there is one): a helper call there spends the per-model upstream rate limit the forecasters
 need (review of 5438c41). `fallback_openrouter.build_free_support_llm` enforces it at build time: a kind
 whose slug a forecaster holds takes the next listed fallback that no forecaster holds, its 429 stand-in
 is chosen the same way, and with nothing left the role gets an `UnavailableFreeSupportLlm` that fails at
@@ -1558,7 +1560,39 @@ through `read_body_capped` so peak memory during the read is bounded by it.
 A per-forecaster outer deadline, wrapped via `asyncio.wait_for` around each `_make_prediction` call. A single
 stuck forecaster used to be able to hold a question for `REASONING_MODEL_CONFIG`'s litellm timeout times its
 `allowed_tries` (see `llm_configs.py`); this caps that worst case, at which point the forecaster is dropped with
-a loud WARNING and the other models carry the ensemble.
+a loud WARNING and the other models carry the ensemble. On the free tier a drop starts the standby
+forecaster under its own shorter deadline ("FREE_TIER_STANDBY_FORECASTER_MODEL").
+
+### FREE_TIER_STANDBY_FORECASTER_MODEL
+
+The free tier's fourth forecaster, `nvidia/nemotron-3.5-lightning:free`, started for a question only when one
+of the three slots has dropped out of it, so the published median stays a median of three. Queue 5
+(2026-12-14) chose it over a longer soft deadline for free forecasters, on the run logs:
+
+| Since | Model (`:free`) | Forecasts | Dropped | Wall s (min / median / p90 / max) |
+|---|---|---|---|---|
+| 34c8f18 live (2026-12-14 11:03 UTC, 20 runs, 9 questions) | `nemotron-3-ultra-550b-a55b` | 9 | 2 soft deadline | 184 / 340 / 538 / 538 |
+| | `muse-ember-1.1` | 9 | 0 | 43 / 66 / 171 / 171 |
+| | `nemotron-3.5-super-vl` | 9 | 0 | 98 / 155 / 339 / 339 |
+| every retained log (2026-11-30 on, 118 questions) | `nemotron-3-ultra-550b-a55b` | 130 | 14 soft deadline, 34 errors | 28 / 280 / 490 / 571 |
+
+Walls run from the fan-out's start (the question's `MARKET_RANKING` line; it matches the start each
+`SOFT_DEADLINE` line implies to within 0.1 s on 12 of the 14 drops) to the member's `MEMBER_FORECAST`.
+Why not a longer deadline: it helps only a timeout, and 34 of ultra's 48 drops were errors (the last
+2026-12-07); a cancelled call leaves no sign it would ever have answered; and it would hold every slow
+question longer. The standby covers either kind of drop, and costs time only on a question that already
+lost a slot. The run timeout is not at risk either way: the longest run is 697 s against `RUN_TIMEOUT_S`
+(70 min), and every budget is 3510 s on questions that close hours out.
+
+How it runs (`forecaster._wait_for_roster`): once per question, at the first slot that ends in an exception
+(its soft deadline included), if the question still has `FREE_TIER_STANDBY_SOFT_DEADLINE_S` (300 s) plus
+`WALL_CLOCK_STACKING_MIN_BUDGET` left; under its own 300 s soft deadline; then inside the same question wall
+as every slot, so it can never push a question past its close. A drop that leaves too little time logs
+`FORECASTER_STANDBY ... action=skipped reason=budget`. Two drops still start one standby. It is built exactly
+as a slot (`llm_configs.build_standby_forecaster_llm`, after the run-start check), counts as a live forecaster
+slug so no support role runs on it (it left `FREE_TIER_SUPPORT_MODEL_FALLBACKS` for that reason), and has no
+fallback: delisted at run start (a `forecaster_standby` swap to `none`), or already running as a healed slot
+(lightning is the slots' first fallback), there is simply no standby that run. A paid roster has none.
 
 ### MIN_FORECASTERS_TO_PUBLISH
 

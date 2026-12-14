@@ -4,12 +4,14 @@ Keeping these objects in a single module avoids merge-conflicts and makes it
 possible to tweak/benchmark models without touching application code.
 """
 
+import logging
 from typing import Any
 
 from forecasting_tools import GeneralLlm
 
 from metaculus_bot.constants import (
     FREE_TIER_FORECASTER_MODELS,
+    FREE_TIER_STANDBY_FORECASTER_MODEL,
     FREE_TIER_STRUCTURED_SUPPORT_MODEL,
     FREE_TIER_STRUCTURED_SUPPORT_MODEL_FALLBACKS,
     FREE_TIER_SUPPORT_MODEL,
@@ -19,12 +21,16 @@ from metaculus_bot.constants import (
     support_model_route,
 )
 from metaculus_bot.fallback_openrouter import (
+    FREE_STANDBY_ROSTER_ROLE,
     FREE_STRUCTURED_SUPPORT_ROSTER_ROLE,
     FREE_SUPPORT_ROSTER_ROLE,
     build_free_support_llm,
     build_llm_with_openrouter_fallback,
+    free_standby_forecaster_slug,
 )
 from metaculus_bot.free_roster import FreeRole, resolve_free_slug
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "DISAGREEMENT_ANALYZER_LLM",
@@ -232,6 +238,23 @@ def _build_forecaster_llms() -> list[GeneralLlm]:
 
 
 FORECASTER_LLMS: list[GeneralLlm] = _build_forecaster_llms()
+
+
+def build_standby_forecaster_llm() -> GeneralLlm | None:
+    """The free tier's standby forecaster for this run, built AFTER the run-start check; None without one.
+
+    Built exactly like a slot, so its spend, retry and wall are a slot's. See docs/constants.md
+    "FREE_TIER_STANDBY_FORECASTER_MODEL".
+    """
+    slug = free_standby_forecaster_slug()
+    if slug is None:
+        if forecaster_free_tier_enabled():
+            logger.warning(
+                "No free standby forecaster this run: %s is delisted or already runs as a slot",
+                FREE_TIER_STANDBY_FORECASTER_MODEL,
+            )
+        return None
+    return _forecaster_slot(slug)
 
 
 def _forecaster_display_name(llm: GeneralLlm) -> str:
@@ -465,6 +488,10 @@ def free_roster_roles() -> list[FreeRole]:
                 configured=[model for model, _ in _FREE_TIER_FORECASTER_SLOTS],
                 fallbacks=_FREE_TIER_FORECASTER_FALLBACKS,
             )
+        )
+        # No fallbacks: a delisted standby logs its swap to none, and the run goes without one.
+        roles.append(
+            FreeRole(role=FREE_STANDBY_ROSTER_ROLE, configured=[FREE_TIER_STANDBY_FORECASTER_MODEL], fallbacks=())
         )
         support.append(_FREE_TIER_PARSER_MODEL)
     if support_model_route() == SUPPORT_ROUTE_FREE and FREE_TIER_SUPPORT_MODEL not in support:

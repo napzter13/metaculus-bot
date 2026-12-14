@@ -349,6 +349,15 @@ class TestSupportNeverOnAForecasterSlot:
                 (FREE_TIER_FORECASTER_MODELS[0], FREE_TIER_FORECASTER_MODELS[1], _FALLBACKS[0]),
                 id="forecaster-onto-glm",
             ),
+            pytest.param(
+                (
+                    FREE_TIER_FORECASTER_MODELS[0],
+                    FREE_TIER_FORECASTER_MODELS[1],
+                    _FALLBACKS[0],
+                    "openrouter/google/gemma-4-26b-a4b-it:free",
+                ),
+                id="forecaster-onto-glm-and-glm-the-only-plain-stand-in-left",
+            ),
         ],
     )
     def test_no_built_support_llm_or_stand_in_runs_on_a_live_forecaster(
@@ -359,6 +368,8 @@ class TestSupportNeverOnAForecasterSlot:
         check_free_roster(llm_configs.free_roster_roles(), fetch=lambda: listed)
         live = {llm.model for llm in llm_configs.build_free_tier_run_llms()["forecasters"]}
         assert len(live) == 3
+        standby = llm_configs.build_standby_forecaster_llm()
+        live |= {standby.model} if standby is not None else set()
         for llm in _every_support_llm():
             if isinstance(llm, UnavailableFreeSupportLlm):
                 continue

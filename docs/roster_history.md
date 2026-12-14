@@ -107,6 +107,13 @@ run start a slug missing from the public list runs as the next listed fallback a
 each slot answers, in the bot's format, inside the wall, on the bot's key. A config-era boundary: read it
 at the merge-to-main timestamp.
 
+**Standby forecaster (queue 5, 2026-12-14).** `nvidia/nemotron-3.5-lightning:free`, fallback 1 above, also
+became the free tier's standby: started for a question only once a slot has dropped out of it, so the
+median stays a median of three (docs/constants.md "FREE_TIER_STANDBY_FORECASTER_MODEL", which holds the
+run-log evidence that chose it over a longer soft deadline). Three more live free calls on the same
+numeric prompt and research, under its 300 s soft deadline: 161.5, 84.8 and 142.8 s, each `rung=block`.
+It left the support fallbacks, so no support role spends its rate limit. A config-era boundary.
+
 ## Support models
 
 A support model sits in one of two places, and the boundary is who builds the client. `llm_configs.py` holds the module-level `GeneralLlm` objects and config dicts, meaning every role the forecaster pipeline constructs once at import time; those are the four bullets below. `constants.py` holds a bare model-id string for each support role whose consuming module builds its own client at call time, kept beside that role's env-var name, timeout and price note; those are the list after them. The strings cannot be moved into `llm_configs.py`. `constants.py` is a foundation leaf under the pyproject import-linter contract, importing `llm_configs.py` from it is a genuine circular import through `fallback_openrouter.py`, and `llm_configs.py` reads no environment variables, which several of these roles need. `tests/test_model_name_locations.py` pins the full set of files allowed to hold a model-id literal, so neither list can quietly grow a third home.

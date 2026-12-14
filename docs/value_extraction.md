@@ -104,12 +104,28 @@ Rationale that used to live in comments inside `metaculus_bot/structured_parse.p
 `FORECASTER_SOFT_DEADLINE` and the question's close-aware wall. `_research_and_make_predictions` sets the
 question's wall around the fan-out and `_forecaster_with_soft_deadline` narrows it to its soft deadline
 (`structured_parse.parse_deadline`, a context variable each forecaster task copies). The constrained call
-then gets at most `STRUCTURED_PARSE_CONSTRAINED_TIMEOUT_S` (90 s), never more than the time left minus
-`STRUCTURED_PARSE_FALLBACK_RESERVE_S` (60 s) for the `structure_output` fallback, under an `asyncio.wait_for`
-as well as the request timeout, and is skipped below `STRUCTURED_PARSE_MIN_CONSTRAINED_S` (15 s). A
-near-close question therefore goes straight to the plain parse instead of losing the forecaster to the
-deadline. It matters since the free route gave the constrained call a real model (2026-12-14), where before
-it 404'd at once (review of 5438c41). Outside a forecaster (the stacker, tests) the call keeps its 90 s.
+then gets at most `STRUCTURED_PARSE_CONSTRAINED_TIMEOUT_S` (90 s), never more than the time left minus the
+plain parse's reserve, under an `asyncio.wait_for` as well as the request timeout, and is skipped below
+`STRUCTURED_PARSE_MIN_CONSTRAINED_S` (15 s). A near-close question therefore goes straight to the plain parse
+instead of losing the forecaster to the deadline. It matters since the free route gave the constrained call a
+real model (2026-12-14), where before it 404'd at once (review of 5438c41). Outside a forecaster (the
+stacker, tests) the call keeps its 90 s.
+
+The reserve (`structured_parse.plain_parse_reserve_s`, review of ac4b9c6) is computed from the parser the
+call is given, not set by hand: forecasting-tools' `structure_output` tries `FT_STRUCTURE_OUTPUT_TRIES` (3)
+times, 1 s apart; each try is one parser invoke of `allowed_tries` (3) tries with ft's backoff, at most
+10 + 20 s; a free parser hands a 429 to its stand-in, which runs the same ladder again; every failed try costs
+about a second (`STRUCTURED_PARSE_FAILED_TRY_S`); then one successful call (`STRUCTURED_PARSE_PLAIN_CALL_S`,
+45 s). For the free parser that is 3 x 2 x 33 + 2 + 45 = 245 s; for the paid parser, with no stand-in,
+3 x 33 + 2 + 45 = 146 s. Tests pin the mirrored backoff and try counts against ft's own retry code.
+
+Live evidence, 2026-12-14 (free calls in kira-earn, the bot's code, real forecaster rationales from that
+day's runs): gemma-4-31b and its stand-in gemma-4-26b both answered 429 "rate-limited upstream" on five of
+six plain parses, each ending after the whole ladder in 119 to 130 s, which is this ladder at its mean
+backoff. The one parse that landed took 74.4 s after two hand-offs to the stand-in; at least 31 s of that
+was backoff and an outer sleep, so the successful call took at most about 43 s, which bounds
+`STRUCTURED_PARSE_PLAIN_CALL_S`. No logged run has yet needed this rung (124 block, 10 repair, 0 LLM since
+2026-11-30).
 
 ## What the ladder does NOT decide
 

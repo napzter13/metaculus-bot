@@ -79,6 +79,7 @@ incidents behind the design.
 | `FREE_ROSTER_SWAP` | `free_roster.py:check_free_roster` | Run-start WARNING: a configured `:free` slug is missing from OpenRouter's public model list and runs as a listed stand-in (or `none`). Alertable: the Kira scheduler shows AMBER. |
 | `FREE_ROSTER_CHECK` | `free_roster.py:check_free_roster` | Run-start: whether the free-roster check read the model list (`ok`) or kept the configured roster (`unavailable`, `implausible`). |
 | `FREE_SUPPORT_RETRY` | `fallback_openrouter.py:FreeSupportLlm.invoke` | A free support model answered 429; the call was retried once on the next listed free model of its kind. |
+| `FORECASTER_STANDBY` | `forecaster.py:TemplateForecaster._start_standby` | A free-tier roster slot dropped out of a question; the standby forecaster was started, or skipped for lack of budget. |
 | `FREE_SUPPORT_SKIPPED` | `fallback_openrouter.py:UnavailableFreeSupportLlm.invoke` | A free support or schema role had no free model outside the live forecaster slots; it failed soft at once, no request. |
 | `RESEARCH_PRIMARY` | `research/orchestrator.py:_log_primary_outcome` | Per question: the primary research provider's status (and `fallback=<vendor>` when one answered in its place). A run whose `ok` or `inactive` lines are not a strict majority is "research down" or "research thin" (AMBER on Kira). |
 | `RESEARCH_PROVIDER` | `research/gdelt.py:gdelt_headlines` | Per question GDELT ran for: its outcome, article and request counts, timespan and latency. Never blocks a forecast. |
@@ -1214,6 +1215,17 @@ financial-classifier calls.
 whose kind has no free model left outside the live forecaster slots (docs/constants.md
 "support_model_route"). No request is made; the role fails soft at once (page digest to BM25, the
 constrained parse to the plain one). Expected only after a forecaster swap onto the structured model.
+
+### FORECASTER_STANDBY
+
+`FORECASTER_STANDBY: question=<qid> dropped=<slug> standby=<slug> action=started|skipped reason=drop|budget`,
+from `forecaster.TemplateForecaster._start_standby`, at most once per question: the first time a free-tier
+roster slot ends in an exception (its soft deadline included), the standby forecaster
+(docs/constants.md "FREE_TIER_STANDBY_FORECASTER_MODEL") is started (INFO, `reason=drop`), or skipped
+(WARNING, `reason=budget`) when the question has less than `FREE_TIER_STANDBY_SOFT_DEADLINE_S` plus
+`WALL_CLOCK_STACKING_MIN_BUDGET` left. The dropped slot still counts in `FORECASTER_DROPS`; the standby's own
+answer is a `MEMBER_FORECAST` and is named in `FORECASTERS_SURVIVED`, whose `survived` then counts it (so a
+topped-up question reads 3/3 against a roster of three). Its own failure is a drop like a slot's.
 
 ### RESEARCH_PRIMARY
 

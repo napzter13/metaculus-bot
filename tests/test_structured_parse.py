@@ -45,6 +45,7 @@ def parser_llm():
     """
     llm = MagicMock(spec=GeneralLlm)
     llm.model = "openrouter/some/other-model"
+    llm.allowed_tries = 3  # UTILITY_MODEL_CONFIG's, as the real parser has
     return llm
 
 
@@ -374,7 +375,7 @@ class TestTheSalvageFitsTheDeadline:
     @pytest.mark.asyncio
     async def test_a_near_deadline_shrinks_the_constrained_call(self, parser_llm):
         constrained = _patch_build_constrained_llm('{"prediction_in_decimal": 0.42}')
-        left = sp.STRUCTURED_PARSE_FALLBACK_RESERVE_S + 40
+        left = sp.plain_parse_reserve_s(parser_llm) + 40
         with (
             patch.object(sp, "_build_constrained_llm", return_value=constrained) as build_mock,
             sp.parse_deadline(time.monotonic() + left),
@@ -386,7 +387,7 @@ class TestTheSalvageFitsTheDeadline:
     @pytest.mark.asyncio
     async def test_too_little_left_goes_straight_to_the_plain_parse(self, parser_llm):
         fallback = AsyncMock(return_value=BinaryPrediction(prediction_in_decimal=0.3))
-        left = sp.STRUCTURED_PARSE_FALLBACK_RESERVE_S + sp.STRUCTURED_PARSE_MIN_CONSTRAINED_S - 5
+        left = sp.plain_parse_reserve_s(parser_llm) + sp.STRUCTURED_PARSE_MIN_CONSTRAINED_S - 5
         with (
             patch.object(sp, "_build_constrained_llm") as build_mock,
             patch.object(sp, "structure_output", new=fallback),
@@ -399,7 +400,7 @@ class TestTheSalvageFitsTheDeadline:
     @pytest.mark.asyncio
     async def test_a_hung_constrained_call_is_cut_at_its_budget(self, parser_llm, monkeypatch: pytest.MonkeyPatch):
         """The per-request timeout is litellm's; the wait_for is what actually holds the line."""
-        monkeypatch.setattr(sp, "STRUCTURED_PARSE_FALLBACK_RESERVE_S", 0.0)
+        monkeypatch.setattr(sp, "plain_parse_reserve_s", lambda _parser: 0.0)
         monkeypatch.setattr(sp, "STRUCTURED_PARSE_MIN_CONSTRAINED_S", 0.01)
 
         async def hang(*_: object, **__: object) -> str:
@@ -426,3 +427,102 @@ class TestTheSalvageFitsTheDeadline:
             with sp.parse_deadline(50.0):
                 assert sp._PARSE_DEADLINE.get() == 50.0
         assert sp._PARSE_DEADLINE.get() is None
+
+
+class TestThePlainParseReserve:
+    """Review of ac4b9c6: the reserve comes from the parser's own retries and stand-in, not a flat guess."""
+
+    @pytest.mark.parametrize(("tries", "ceiling"), [(1, 0.0), (2, 10.0), (3, 30.0), (4, 70.0), (5, 130.0)])
+    def test_the_backoff_ceiling(self, tries: int, ceiling: float) -> None:
+        assert sp.retry_backoff_ceiling_s(tries) == ceiling
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tries", [2, 3, 5])
+    async def test_the_ceiling_is_forecasting_tools_own_worst_case(
+        self, tries: int, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An invoke that always fails, its random waits pinned to their upper bound: what it sleeps is the ceiling."""
+        import random
+
+        slept: list[float] = []
+        real_sleep = asyncio.sleep
+
+        async def _record(seconds: float, *args: object) -> None:
+            if seconds >= 1:
+                slept.append(seconds)
+            await real_sleep(0)
+
+        monkeypatch.setattr(random, "uniform", lambda _low, high: high)
+        monkeypatch.setattr(asyncio, "sleep", _record)
+        llm = GeneralLlm(model="openrouter/vendor/parser:free", allowed_tries=tries)
+        monkeypatch.setattr(llm, "_mockable_direct_call_to_model", AsyncMock(side_effect=RuntimeError("429")))
+        with pytest.raises(RuntimeError):
+            await llm.invoke("p")
+        assert len(slept) == tries - 1
+        assert sum(slept) == sp.retry_backoff_ceiling_s(tries)
+
+    @pytest.mark.asyncio
+    async def test_structure_outputs_own_tries_are_forecasting_tools_own(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The plain parse on a parser that always fails: its tries and sleeps are what the reserve counts."""
+        import random
+
+        slept: list[float] = []
+        real_sleep = asyncio.sleep
+
+        async def _record(seconds: float, *args: object) -> None:
+            if seconds >= 1:
+                slept.append(seconds)
+            await real_sleep(0)
+
+        monkeypatch.setattr(random, "uniform", lambda _low, high: high)
+        monkeypatch.setattr(asyncio, "sleep", _record)
+        llm = GeneralLlm(model="openrouter/vendor/parser:free", allowed_tries=2)
+        direct = AsyncMock(side_effect=RuntimeError("429"))
+        monkeypatch.setattr(llm, "_mockable_direct_call_to_model", direct)
+        with pytest.raises(RuntimeError):
+            await sp.structure_output("text", BinaryPrediction, model=llm)
+        assert direct.await_count == sp.FT_STRUCTURE_OUTPUT_TRIES * 2
+        backoff = sp.FT_STRUCTURE_OUTPUT_TRIES * sp.retry_backoff_ceiling_s(2)
+        assert sum(slept) == backoff + (sp.FT_STRUCTURE_OUTPUT_TRIES - 1) * sp.FT_STRUCTURE_OUTPUT_RETRY_SLEEP_S
+
+    @pytest.mark.parametrize(("tries", "ceiling"), [(1, 0.0), (3, 30.0), (4, 70.0)])
+    def test_a_parser_without_a_stand_in_reserves_one_ladder(self, parser_llm, tries: int, ceiling: float) -> None:
+        parser_llm.allowed_tries = tries
+        ladder = ceiling + tries * sp.STRUCTURED_PARSE_FAILED_TRY_S
+        expected = 3 * ladder + 2 * 1.0 + sp.STRUCTURED_PARSE_PLAIN_CALL_S
+        assert sp.plain_parse_reserve_s(parser_llm) == expected
+
+    def test_a_free_parser_with_a_stand_in_reserves_two_ladders(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from metaculus_bot import free_roster, llm_configs
+        from metaculus_bot.constants import FORECASTER_FREE_TIER_ENABLED_ENV
+        from metaculus_bot.fallback_openrouter import FreeSupportLlm
+
+        monkeypatch.setenv(FORECASTER_FREE_TIER_ENABLED_ENV, "true")
+        monkeypatch.setenv("OPENROUTER_API_KEY", "personal-test-key")
+        free_roster.reset_free_roster_swaps()
+        parser = llm_configs._build_parser_llm()
+        assert isinstance(parser, FreeSupportLlm)
+        assert parser.alternate_model is not None
+        assert parser.allowed_tries == 3
+        ladder = 30.0 + 3 * sp.STRUCTURED_PARSE_FAILED_TRY_S
+        assert sp.plain_parse_reserve_s(parser) == 3 * 2 * ladder + 2 * 1.0 + sp.STRUCTURED_PARSE_PLAIN_CALL_S
+
+    @pytest.mark.asyncio
+    async def test_a_stand_in_shrinks_the_constrained_call_further(self, parser_llm) -> None:
+        """Same time left: the constrained call still runs for the plain parser, and is skipped once a stand-in's
+        ladder must fit too."""
+        left = sp.plain_parse_reserve_s(parser_llm) + sp.STRUCTURED_PARSE_MIN_CONSTRAINED_S + 5
+        free_parser = MagicMock(spec=GeneralLlm)
+        free_parser.model = parser_llm.model
+        free_parser.allowed_tries = 3
+        free_parser.alternate_model = "openrouter/vendor/stand-in:free"
+        fallback = AsyncMock(return_value=BinaryPrediction(prediction_in_decimal=0.3))
+        constrained = _patch_build_constrained_llm('{"prediction_in_decimal": 0.42}')
+        for parser, expect_constrained in ((parser_llm, True), (free_parser, False)):
+            with (
+                patch.object(sp, "_build_constrained_llm", return_value=constrained) as build_mock,
+                patch.object(sp, "structure_output", new=fallback),
+                sp.parse_deadline(time.monotonic() + left),
+            ):
+                await parse_structured("text", BinaryPrediction, parser)
+            assert build_mock.called is expect_constrained

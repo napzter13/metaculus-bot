@@ -21,6 +21,7 @@ from metaculus_bot import cli, free_roster, llm_configs
 from metaculus_bot.constants import (
     FORECASTER_FREE_TIER_ENABLED_ENV,
     FREE_ROSTER_MIN_LISTED_IDS,
+    FREE_TIER_STANDBY_FORECASTER_MODEL,
     FREE_TIER_SUPPORT_MODEL,
     SUPPORT_MODEL_ROUTE_ENV,
 )
@@ -86,3 +87,20 @@ def test_a_fully_listed_roster_runs_the_free_singletons_untouched(free_singleton
     assert [llm.model for llm in llms["forecasters"]] == _CONFIGURED
     assert llms["parser"] is free_singletons["PARSER_LLM"]
     assert llms["parser"].model == FREE_TIER_SUPPORT_MODEL
+
+
+def test_a_listed_standby_reaches_the_bot() -> None:
+    llms = _run_main(_ids(*_CONFIGURED, *_FALLBACKS, FREE_TIER_SUPPORT_MODEL))
+    assert llms["standby_forecaster"].model == FREE_TIER_STANDBY_FORECASTER_MODEL
+
+
+@pytest.mark.parametrize(
+    "listed",
+    [
+        pytest.param((*_CONFIGURED, FREE_TIER_SUPPORT_MODEL), id="delisted"),
+        pytest.param((*_CONFIGURED[1:], *_FALLBACKS, FREE_TIER_SUPPORT_MODEL), id="a-slot-healed-onto-it"),
+    ],
+)
+def test_no_standby_reaches_the_bot_when_the_check_rules_it_out(listed: tuple[str, ...]) -> None:
+    llms = _run_main(_ids(*listed))
+    assert "standby_forecaster" not in llms

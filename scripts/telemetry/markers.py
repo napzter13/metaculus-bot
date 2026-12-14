@@ -427,6 +427,15 @@ MARKER_SPECS: list[MarkerSpec] = [
         qid_kind=QID_KIND_QUESTION_ID,  # forecaster.py emits question.id_of_question
     ),
     MarkerSpec(
+        "forecaster_standby",
+        # Why: a free-tier question a slot dropped out of, topped up (or not) by the standby. Receipt: docs/telemetry_markers.md "FORECASTER_STANDBY".
+        re.compile(
+            r"FORECASTER_STANDBY:\s*question=(?P<question>\S+)\s+dropped=(?P<dropped>\S+)\s+standby=(?P<standby>\S+)"
+            r"\s+action=(?P<action>\S+)\s+reason=(?P<reason>\S+)"
+        ),
+        qid_kind=QID_KIND_QUESTION_ID,  # forecaster.py emits question.id_of_question
+    ),
+    MarkerSpec(
         "extreme_call",
         # Why: lone, not p, is the finding: neighbours change it. Receipt: docs/telemetry_markers.md "EXTREME_CALL".
         re.compile(

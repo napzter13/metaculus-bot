@@ -161,8 +161,13 @@ def next_listed_free(current: str, fallbacks: Sequence[str], *, avoid: Collectio
     delisted would only turn one failure into another, so when the run-start check read the list it is
     consulted.
     """
-    for slug in fallbacks:
-        if slug != current and slug not in avoid and (_served is None or _listed_id(slug) in _served):
+    return first_listed_free(fallbacks, avoid={*avoid, current})
+
+
+def first_listed_free(candidates: Sequence[str], *, avoid: Collection[str] = ()) -> str | None:
+    """The first of ``candidates`` outside ``avoid`` that the last read list carries; any, when none was read."""
+    for slug in candidates:
+        if slug not in avoid and (_served is None or _listed_id(slug) in _served):
             return slug
     return None
 

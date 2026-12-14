@@ -11,6 +11,7 @@ from metaculus_bot.constants import (
     CREDIT_ALERT_RESUME_DATE,
     FREE_ROUTABLE_SUPPORT_ROLES,
     FREE_TIER_FORECASTER_MODELS,
+    FREE_TIER_STANDBY_FORECASTER_MODEL,
     FREE_TIER_STRUCTURED_SUPPORT_MODEL,
     FREE_TIER_STRUCTURED_SUPPORT_MODEL_FALLBACKS,
     FREE_TIER_SUPPORT_MODEL,
@@ -33,7 +34,7 @@ from metaculus_bot.credit_telemetry import (
     llm_call_metadata,
     plain_llm_key_alias,
 )
-from metaculus_bot.free_roster import next_listed_free, resolve_free_slug
+from metaculus_bot.free_roster import first_listed_free, next_listed_free, resolve_free_slug
 from metaculus_bot.llm_retry import llm_status_code
 
 logger: logging.Logger = logging.getLogger(__name__)
@@ -483,6 +484,7 @@ _FREE_SUPPORT_DROPPED_KWARGS: tuple[str, ...] = ("reasoning", "reasoning_effort"
 # The free-roster role each kind of free support model is checked and healed under (free_roster).
 FREE_SUPPORT_ROSTER_ROLE = "support"
 FREE_STRUCTURED_SUPPORT_ROSTER_ROLE = "structured_support"
+FREE_STANDBY_ROSTER_ROLE = "forecaster_standby"
 
 
 def _is_rate_limited(exc: BaseException) -> bool:
@@ -554,11 +556,28 @@ class UnavailableFreeSupportLlm(GeneralLlm):
         )
 
 
+def _free_forecaster_slot_slugs() -> frozenset[str]:
+    """The three free slots' slugs in this process, run-start swaps applied."""
+    return frozenset(resolve_free_slug(model, role="forecaster") for model in FREE_TIER_FORECASTER_MODELS)
+
+
+def free_standby_forecaster_slug() -> str | None:
+    """The free standby forecaster's slug, or None: free tier off, delisted at run start, or a healed slot's slug.
+
+    No fallback on purpose: the standby only tops a dropped question back up to three, so a second-choice
+    model is not worth taking a support model's or a slot's stand-in's rate limit for.
+    """
+    if not forecaster_free_tier_enabled():
+        return None
+    return first_listed_free((FREE_TIER_STANDBY_FORECASTER_MODEL,), avoid=_free_forecaster_slot_slugs())
+
+
 def live_free_forecaster_slugs() -> frozenset[str]:
-    """The slugs the free forecasters run on in this process, swaps applied; empty when they are not free."""
+    """The slugs the free forecasters run on in this process (slots and standby, swaps applied); empty when paid."""
     if not forecaster_free_tier_enabled():
         return frozenset()
-    return frozenset(resolve_free_slug(model, role="forecaster") for model in FREE_TIER_FORECASTER_MODELS)
+    standby = free_standby_forecaster_slug()
+    return _free_forecaster_slot_slugs() | ({standby} if standby is not None else frozenset())
 
 
 def build_free_support_llm(role: str, *, structured: bool, **kwargs: Any) -> GeneralLlm:

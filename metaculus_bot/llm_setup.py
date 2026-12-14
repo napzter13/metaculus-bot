@@ -22,6 +22,8 @@ class ForecasterSetup:
     stacker_llm: GeneralLlm | None
     analyzer_llm: GeneralLlm | None
     predictions_per_report: int
+    # Started only for a question one of ``forecaster_llms`` dropped out of (the free tier's standby).
+    standby_forecaster_llm: GeneralLlm | None = None
 
 
 def _pop_forecaster_llms(normalized_llms: dict[str, Any]) -> list[GeneralLlm]:
@@ -41,7 +43,7 @@ def _pop_forecaster_llms(normalized_llms: dict[str, Any]) -> list[GeneralLlm]:
 
 
 def _pop_single_llm(normalized_llms: dict[str, Any], key: str) -> GeneralLlm | None:
-    """Pop a single-model role (``stacker`` / ``analyzer``) off the llms dict.
+    """Pop a single-model role (``stacker`` / ``analyzer`` / ``standby_forecaster``) off the llms dict.
 
     Returns None when the key is absent or holds something other than a GeneralLlm; the
     key is removed either way so it never reaches the framework's own llms mapping.
@@ -86,6 +88,7 @@ def prepare_llm_config(
 
     stacker_llm = _pop_single_llm(normalized_llms, "stacker")
     analyzer_llm = _pop_single_llm(normalized_llms, "analyzer")
+    standby_forecaster_llm = _pop_single_llm(normalized_llms, "standby_forecaster")
 
     required_keys = {"default", "parser", "researcher", "summarizer"}
     missing = sorted(k for k in required_keys if k not in normalized_llms)
@@ -108,6 +111,7 @@ def prepare_llm_config(
         stacker_llm=stacker_llm,
         analyzer_llm=analyzer_llm,
         predictions_per_report=effective_predictions,
+        standby_forecaster_llm=standby_forecaster_llm,
     )
 
 

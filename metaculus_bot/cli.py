@@ -56,6 +56,7 @@ from metaculus_bot.llm_configs import (
     STACKER_LLM,
     SUMMARIZER_LLM,
     build_free_tier_run_llms,
+    build_standby_forecaster_llm,
     free_roster_roles,
 )
 from metaculus_bot.mantic import (
@@ -436,6 +437,9 @@ def _run_llms() -> dict[str, Any]:
     }
     if any(swap.replacement for swap in check_free_roster(free_roster_roles())):
         llms.update(build_free_tier_run_llms())
+    # Always after the check, swap or not: it decides whether the standby is listed and free of the slots.
+    if (standby := build_standby_forecaster_llm()) is not None:
+        llms["standby_forecaster"] = standby
     return llms
 
 
