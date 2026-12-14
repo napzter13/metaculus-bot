@@ -48,6 +48,13 @@ TRANSIENT_RED_STREAK = 4
 # What a repeated blip most likely is. A flat outage and a wrong host look the same from here, and the
 # host is configurable (the bot reads METACULUS_API_BASE_URL), so the red message names both.
 BLIP_HOST_HINT = "check the connection, or check the configured host (METACULUS_API_BASE_URL)"
+# Run quality, judged from the bot's own markers (store.scan_quality) and kept across runs, so an empty
+# run after a bad one cannot turn the status green again. A question is under-forecast when fewer than
+# two thirds of its configured forecasters survived (1 of 3: a "median" of one model). Three such
+# questions in a row is a roster problem, not bad luck: 2026-10-20 to 12-14 ran on one model of three
+# while every run said green.
+LOW_SURVIVAL_AMBER_STREAK = 3
+HEALTHY_SURVIVAL = (2, 3)  # survived/configured at or above this fraction is a healthy question
 
 CommandFor = Callable[[Workflow], list[str]]
 
@@ -442,6 +449,7 @@ class Scheduler:
             state.update(last_transient_finished=store.iso(now), transient_note=error, pid=None)
         else:
             self._record_real_run(wf, _Finished(run, rc_value, error, summary, now))
+            self._record_quality(wf, store.scan_quality(run.log_path))
         self._save_state()
         rt = self._rt[wf.name]
         rt.run = None
@@ -450,6 +458,39 @@ class Scheduler:
         if rt.pending and not self._stopping:
             rt.pending = False
             self._start(wf, now, latest_slot(wf.slots, now))
+
+    def _record_quality(self, wf: Workflow, quality: dict[str, Any]) -> None:
+        """Fold one finished run's quality markers into the workflow's persisted state.
+
+        Each fact changes only when the run produced evidence about it: a run with no question leaves
+        the survival streak and the research verdict as they were, and a run whose roster check could
+        not read the model list leaves the last known swaps in place.
+        """
+        state = self._wstate(wf)
+        good_num, good_den = HEALTHY_SURVIVAL
+        for survived, configured in quality["survival"]:
+            low = configured > 0 and survived * good_den < configured * good_num
+            state["low_survival_streak"] = int(state.get("low_survival_streak", 0)) + 1 if low else 0
+            state["last_survival"] = f"{survived}/{configured}"
+        if quality["primary"]:
+            down = all(status == "errored" for _, status in quality["primary"])
+            state["research_down"] = down
+            state["research_down_provider"] = quality["primary"][-1][0] if down else None
+        if quality["roster_checked"]:
+            state["roster_swaps"] = list(quality["roster_swaps"])
+
+    def _quality_reasons(self, wf: Workflow) -> list[str]:
+        """Why this workflow's runs are worse than they look: each reason alone makes it AMBER."""
+        state = self._wstate(wf)
+        reasons: list[str] = []
+        streak = int(state.get("low_survival_streak", 0))
+        if streak >= LOW_SURVIVAL_AMBER_STREAK:
+            reasons.append(f"forecasters {state.get('last_survival')} on {streak} questions in a row")
+        if state.get("research_down"):
+            reasons.append(f"research down ({state.get('research_down_provider')} errored all run)")
+        if state.get("roster_swaps"):
+            reasons.append(f"free roster swapped {','.join(state['roster_swaps'])}")
+        return reasons
 
     def _kill_orphans(self) -> None:
         """A run left behind by a scheduler that died hard is killed, so two never overlap."""
@@ -486,13 +527,14 @@ class Scheduler:
         store.write_text_atomic(self.heartbeat_path, f"{_epoch(now)}\n")
 
     def _health(self, wf: Workflow) -> str:
-        """green, amber (2 or 3 blips in a row) or red (4 in a row, or the last run really failed)."""
+        """green, amber (2 or 3 blips in a row, or a run-quality reason) or red (4 blips in a row, or the
+        last run really failed)."""
         state = self._wstate(wf)
         streak = int(state.get("transient_streak", 0))
         failed = state.get("last_rc") not in (None, 0) and not state.get("last_interrupted")
         if streak >= TRANSIENT_RED_STREAK or failed:
             return "red"
-        return "amber" if streak >= TRANSIENT_AMBER_STREAK else "green"
+        return "amber" if streak >= TRANSIENT_AMBER_STREAK or self._quality_reasons(wf) else "green"
 
     def _live_workflows(self) -> list[Workflow]:
         """Workflows that would run at their next slot: enabled and holding their gate keys."""
@@ -529,6 +571,11 @@ class Scheduler:
             "transient_streak": int(state.get("transient_streak", 0)),
             "transient_note": state.get("transient_note") if state.get("last_transient") else None,
             "health": self._health(wf),
+            "low_survival_streak": int(state.get("low_survival_streak", 0)),
+            "last_survival": state.get("last_survival"),
+            "research_down": bool(state.get("research_down", False)),
+            "roster_swaps": list(state.get("roster_swaps") or []),
+            "quality_reasons": self._quality_reasons(wf),
         }
 
     def _stuck_workflow(self) -> tuple[datetime, Workflow] | None:
@@ -592,6 +639,15 @@ class Scheduler:
         latest = max((s for s in stamps if s is not None), default=None)
         return _epoch(latest)
 
+    def _health_prefix(self) -> str:
+        """``AMBER: `` / ``RED: `` and the run-quality reasons, which go first so the 200-character cap
+        cuts the routine parts of the summary, never the why."""
+        health = self._program_health()
+        if health not in ("amber", "red"):
+            return ""
+        reasons = [f"{wf.name} {reason}" for wf in self._live_workflows() for reason in self._quality_reasons(wf)]
+        return f"{health.upper()}: " + ("; ".join(reasons) + ". " if reasons else "")
+
     def _summary(self, now: datetime, *, stopped: bool) -> str:
         if stopped:
             return "stopped"
@@ -613,8 +669,7 @@ class Scheduler:
                 parts.append(f"{wf.name} waiting for its slot")
             else:
                 parts.append(f"{wf.name} rc={view['last_rc']} {view['questions_forecast']} q")
-        health = self._program_health()
-        prefix = f"{health.upper()}: " if health in ("amber", "red") else ""
+        prefix = self._health_prefix()
         stuck = self._stuck_workflow()
         if stuck is not None:
             streak = int(self._wstate(stuck[1]).get("transient_streak", 0))

@@ -102,7 +102,11 @@ model calls the bot booked (forecasters and parser) were charged $0, with no non
 forecasters answered each question, never all 3, and publishing needs just one (`MIN_FORECASTERS_TO_PUBLISH`
 is 1). One slot, `thinkingmachines/inkling:free`, was dead: OpenRouter refuses it with HTTP 403
 "only available on agentic harnesses" on every call. It was replaced on 2026-10-05 by
-`qwen/qwen3.8-27b:free`. The free `gemma` summarizer also hit an upstream rate limit on every forecast
+`qwen/qwen3.8-27b:free`, which answered for five hours and then went dark like
+`nemotron-3-super-120b-a12b:free` after it: from 2026-10-20 to 2026-12-14 every question was forecast by
+`nemotron-3-ultra` alone. Both were replaced on 2026-12-14 after a live probe (docs/roster_history.md),
+the roster now swaps a delisted free slug at run start, and the status goes AMBER when a run is this thin
+(see "Run quality" below). The free `gemma` summarizer also hit an upstream rate limit on every forecast
 run and fell back to raw news articles. Both are why a paid grant improves forecast quality, not just
 speed.
 
@@ -260,6 +264,26 @@ whose keys you remove stops turning the summary red, and re-enabling it brings t
 real run ends the streak. Red names the configured host because a flat outage and a wrong `METACULUS_API_BASE_URL`
 look the same from here. A blip never advances `last_ok`, since no forecast was made.
 
+### Run quality (forecasters, research, free roster)
+
+A run that exits 0 can still be a bad run. From 2026-10-20 to 2026-12-14 every question was
+forecast by one free model of three, and AskNews refused every question for lack of credit, while the
+status said green: each run with a question exited 1 (red), and the empty run 20 minutes later reset it
+to green. The scheduler now reads three of the bot's markers from the WHOLE log of every finished run
+(not a blip), keeps the verdict in its state across runs, and reports `amber` with the reason first in
+the summary (`AMBER: tournament forecasters 1/3 on 5 questions in a row; ...`). An empty run changes
+none of them.
+
+| Reason | From | Clears when |
+|---|---|---|
+| `forecasters k/n on N questions in a row` | `FORECASTERS_SURVIVED` (and the "Only k/n forecasters succeeded" error), fewer than two thirds surviving on 3 or more consecutive questions | a question with at least two thirds surviving |
+| `research down (<provider> errored all run)` | `RESEARCH_PRIMARY`: every question of a run had its primary provider `errored` | a run in which the primary answered for any question |
+| `free roster swapped a->b` | `FREE_ROSTER_SWAP`: a configured `:free` slug was delisted and ran as a stand-in | a run whose list check swapped nothing (the roster in code was fixed) |
+
+Red still wins: a failed last run or four blips in a row is `red` whatever the quality says. Each
+workflow's view carries `low_survival_streak`, `last_survival`, `research_down`, `roster_swaps` and
+`quality_reasons`.
+
 ### status.json
 
 Written atomically at least every 30 seconds. It is one file with two views, the program contract's
@@ -274,12 +298,12 @@ second.
 | `configured` | true when `METACULUS_TOKEN` and `OPENROUTER_API_KEY` are both set |
 | `missing` | the gate keys not yet set (names only) |
 | `mode` | the seven cost flags as the tournament run sees them |
-| `workflows.<tournament\|minibench\|mantic>` | `enabled`, `configured`, `next_slot`, `last_started`, `last_finished`, `last_rc`, `questions_forecast` and `spend_usd` (totals since the data dir began), `error`, `running`, plus `last_questions`, `last_spend_usd`, `degraded`, `transient` (the last run was a skipped blip), `transient_streak`, `transient_note` and `health` |
+| `workflows.<tournament\|minibench\|mantic>` | `enabled`, `configured`, `next_slot`, `last_started`, `last_finished`, `last_rc`, `questions_forecast` and `spend_usd` (totals since the data dir began), `error`, `running`, plus `last_questions`, `last_spend_usd`, `degraded`, `transient` (the last run was a skipped blip), `transient_streak`, `transient_note`, `health`, and the run-quality fields `low_survival_streak`, `last_survival`, `research_down`, `roster_swaps`, `quality_reasons` (see "Run quality") |
 | `heartbeat` | epoch seconds of the last heartbeat write |
 | `started` | epoch seconds the program process started |
 | `last_run` | the most recently finished run: `kind`, `ok`, `finished` (epoch), `error`, plus `rc`, `degraded` and `transient`; `null` before any run. A workflow in a red blip streak is shown here in preference, so another workflow's clean run cannot hide it |
 | `last_ok` | epoch seconds of the last run that exited 0 and was not a skipped network blip; `null` before one |
-| `health` | `green`, `amber` or `red` (the worst enabled workflow), or `waiting` while keys are missing; amber and red come from blip streaks (see "Network blips") or a real failed last run |
+| `health` | `green`, `amber` or `red` (the worst enabled workflow), or `waiting` while keys are missing; amber and red come from blip streaks (see "Network blips") or a real failed last run, and amber also from a run-quality reason (see "Run quality") |
 | `transient_streak` | the longest current run of consecutive network-blip skips across the workflows |
 
 `last_run.ok` is true only for exit code 0, so a run that published but reported degradation events is

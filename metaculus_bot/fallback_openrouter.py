@@ -28,6 +28,7 @@ from metaculus_bot.credit_telemetry import (
     llm_call_metadata,
     plain_llm_key_alias,
 )
+from metaculus_bot.free_roster import resolve_free_slug
 from metaculus_bot.llm_retry import llm_status_code
 
 logger: logging.Logger = logging.getLogger(__name__)
@@ -483,9 +484,11 @@ def _build_free_support_llm(role: str, **kwargs: Any) -> GeneralLlm:
     path applies unchanged. Only the effort knobs are dropped.
     """
     kept = {k: v for k, v in kwargs.items() if k not in _FREE_SUPPORT_DROPPED_KWARGS}
+    # The run-start list check may have swapped a delisted support slug (free_roster); identity otherwise.
+    model = resolve_free_slug(FREE_TIER_SUPPORT_MODEL)
     return GeneralLlm(
-        model=FREE_TIER_SUPPORT_MODEL,
-        metadata=llm_call_metadata(role, plain_llm_key_alias(FREE_TIER_SUPPORT_MODEL)),
+        model=model,
+        metadata=llm_call_metadata(role, plain_llm_key_alias(model)),
         **kept,
     )
 

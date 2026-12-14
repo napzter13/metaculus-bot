@@ -8,9 +8,16 @@ from typing import Any
 
 from forecasting_tools import GeneralLlm
 
-from metaculus_bot.constants import forecaster_free_tier_enabled
+from metaculus_bot.constants import (
+    FREE_TIER_SUPPORT_MODEL,
+    FREE_TIER_SUPPORT_MODEL_FALLBACKS,
+    SUPPORT_ROUTE_FREE,
+    forecaster_free_tier_enabled,
+    support_model_route,
+)
 from metaculus_bot.credit_telemetry import llm_call_metadata, plain_llm_key_alias
 from metaculus_bot.fallback_openrouter import build_llm_with_openrouter_fallback
+from metaculus_bot.free_roster import FreeRole, resolve_free_slug
 
 __all__ = [
     "DISAGREEMENT_ANALYZER_LLM",
@@ -23,6 +30,8 @@ __all__ = [
     "STACKER_FALLBACK_LLM",
     "STACKER_LLM",
     "SUMMARIZER_LLM",
+    "build_free_tier_run_llms",
+    "free_roster_roles",
 ]
 # Reasoning models ignore (or degrade under) explicit sampling params, so we
 # defer to provider defaults. temperature=None is explicit but redundant on
@@ -151,7 +160,7 @@ _PAID_FORECASTER_SLOTS: list[tuple[str, dict[str, Any]]] = [
 # behaves exactly as it did.
 #
 # These are PLAIN GeneralLlm instances, which _forecaster_slot already produces for them:
-# should_route_via_donated_key matches only openai/anthropic/google, so a nvidia or
+# should_route_via_donated_key matches only openai/anthropic/google, so an nvidia, meta or
 # qwen slug never touches the donated key. That is required, not incidental. Most
 # ``:free`` variants are served by providers outside the donated key's allowed list, so routing
 # them through the wrapper earns a 404 "no allowed providers", a wasted fallback attempt and a
@@ -159,7 +168,7 @@ _PAID_FORECASTER_SLOTS: list[tuple[str, dict[str, Any]]] = [
 #
 # Chosen off the same live 2026-09-26 model-list read, which also caught that the ablation
 # harness's free lineup has rotted: minimax-m2.5:free and qwen3-next-80b-a3b-instruct:free are
-# both DELISTED from OpenRouter now, so that list could not simply be copied. All three below are
+# both DELISTED from OpenRouter now, so that list could not simply be copied. The three chosen then were
 # served, accept `reasoning`, and cap completions at or above REASONING_MODEL_CONFIG's 64k
 # (nemotron-ultra 65,536, qwen3.8-27b 235,929, nemotron-super 235,929).
 #
@@ -171,27 +180,50 @@ _PAID_FORECASTER_SLOTS: list[tuple[str, dict[str, Any]]] = [
 # from the two NVIDIA slots). It was chosen from the model list and endpoint health only and had
 # NOT been called live when committed: one free call must confirm it forecasts before it is deployed.
 #
-# Honest limits, because this is a stopgap and not a roster: only nemotron-super has ever been
-# bake-off validated as a forecaster in this repo (nemotron-ultra times out on some questions);
-# free slugs are rate-limited at the upstream provider and capped per day by OpenRouter; and two of
-# the three are NVIDIA, so ensemble diversity is thinner than the paid roster's. No effort kwarg on
-# any of them, because none of these efforts has been measured here. Turn the flag off the day
-# credits land.
+# 2026-12-14: qwen3.8-27b:free and nemotron-3-super-120b-a12b:free were REPLACED. Both are gone from
+# the public model list and answer 404 "unavailable for free". qwen answered only on 2026-10-05 (five
+# 3/3 forecasts); nemotron-super last answered 2026-10-20 07:41 UTC. From then on every forecast was a
+# "median" of nemotron-ultra alone: 188 tournament and 195 MiniBench questions, all reported green.
+# The replacements were chosen by one live free call each (docs/roster_history.md 2026-12-14, the probe
+# table): the bot's numeric prompt on q47197 with its persisted research, under FORECASTER_SOFT_DEADLINE,
+# then the bot's extraction ladder. meta/muse-ember-1.1:free (122 s) and nvidia/nemotron-3.5-super-vl:free
+# (77 s) both returned the fenced STRUCTURED FORECAST block (rung=block). Meta is a new vendor; z-ai/glm-5.3
+# would have been a third, but it answered 429 "rate-limited upstream" on all four tries, so it waits in
+# the fallback list. Caps: muse-ember 524,288 and super-vl 131,072 completion tokens, both above the 64k
+# in REASONING_MODEL_CONFIG, both accept `reasoning`.
+#
+# Honest limits, because this is a stopgap and not a roster: none of these free models has been
+# bake-off validated as a forecaster here (nemotron-3.5-super-vl is the successor line of the one that
+# was); free slugs are rate-limited upstream and capped per day by OpenRouter; two of the three are
+# NVIDIA. No effort kwarg on any of them, because none of these efforts has been measured here. A slug
+# OpenRouter delists is swapped at run start for the next listed one in _FREE_TIER_FORECASTER_FALLBACKS
+# (free_roster). Turn the flag off the day credits land.
 _FREE_TIER_FORECASTER_SLOTS: list[tuple[str, dict[str, Any]]] = [
     ("openrouter/nvidia/nemotron-3-ultra-550b-a55b:free", {}),
-    ("openrouter/qwen/qwen3.8-27b:free", {}),
-    # The one free model this repo has actually bake-off validated as a forecaster.
-    ("openrouter/nvidia/nemotron-3-super-120b-a12b:free", {}),
+    ("openrouter/meta/muse-ember-1.1:free", {}),
+    ("openrouter/nvidia/nemotron-3.5-super-vl:free", {}),
 ]
+# Ordered stand-ins for a slot the public model list no longer carries (free_roster.check_free_roster),
+# in order of the same 2026-12-14 probe: nemotron-3.5-lightning forecast cleanly (97 s, rung=block,
+# 65,536-token cap); glm-5.3 answered 429 upstream; flint-v1.1 ran into the 600 s wall. A slot that may
+# fail beats one that certainly does, so the last two stay, behind the one that passed.
+_FREE_TIER_FORECASTER_FALLBACKS: tuple[str, ...] = (
+    "openrouter/nvidia/nemotron-3.5-lightning:free",
+    "openrouter/z-ai/glm-5.3:free",
+    "openrouter/recursive/flint-v1.1:free",
+)
 
 
 def _build_forecaster_llms() -> list[GeneralLlm]:
     """The roster in effect: the free-tier stopgap when its flag is set, else the paid roster.
 
-    Only the selected lineup is constructed, so the unused one costs no import-time work.
+    Only the selected lineup is constructed, so the unused one costs no import-time work. A free
+    slot the run-start list check swapped (``free_roster``) is built as its replacement; before the
+    check, and in every process that never runs it, ``resolve_free_slug`` is the identity.
     """
-    slots = _FREE_TIER_FORECASTER_SLOTS if forecaster_free_tier_enabled() else _PAID_FORECASTER_SLOTS
-    return [_forecaster_slot(model, **kwargs) for model, kwargs in slots]
+    if forecaster_free_tier_enabled():
+        return [_forecaster_slot(resolve_free_slug(model), **kwargs) for model, kwargs in _FREE_TIER_FORECASTER_SLOTS]
+    return [_forecaster_slot(model, **kwargs) for model, kwargs in _PAID_FORECASTER_SLOTS]
 
 
 FORECASTER_LLMS: list[GeneralLlm] = _build_forecaster_llms()
@@ -207,6 +239,7 @@ def _forecaster_display_name(llm: GeneralLlm) -> str:
 
 
 FORECASTER_MODEL_NAMES: list[str] = [_forecaster_display_name(llm) for llm in FORECASTER_LLMS]
+
 
 # Summarizer: compresses raw AskNews article markdown into an analyst briefing
 # (AskNews-only; all other providers already emit LLM prose). sol → terra
@@ -224,12 +257,17 @@ FORECASTER_MODEL_NAMES: list[str] = [_forecaster_display_name(llm) for llm in FO
 # also uses UTILITY_MODEL_CONFIG) keeps its allowed_tries=3.
 # 2026-09-22: terra -> gpt-6-sol. Terra has no GPT-6 successor, so every Terra role
 # moves to Sol 6 at the same (low) effort it ran at.
-SUMMARIZER_LLM: GeneralLlm = build_llm_with_openrouter_fallback(
-    "openrouter/openai/gpt-6-sol",
-    role="summarizer",
-    reasoning={"effort": "low"},
-    **{**UTILITY_MODEL_CONFIG, "allowed_tries": 1},
-)
+def _build_summarizer_llm() -> GeneralLlm:
+    """The summarizer; a builder so the run-start free-roster check can rebuild it on a swapped slug."""
+    return build_llm_with_openrouter_fallback(
+        "openrouter/openai/gpt-6-sol",
+        role="summarizer",
+        reasoning={"effort": "low"},
+        **{**UTILITY_MODEL_CONFIG, "allowed_tries": 1},
+    )
+
+
+SUMMARIZER_LLM: GeneralLlm = _build_summarizer_llm()
 # Parser: deterministic extraction of percentiles/JSON from rationales — a
 # capability-saturated task, so it rides the cheapest tier that saturates it and
 # keeps allowed_tries=3 for robustness. mini → luna 2026-08-03: the per-token
@@ -255,9 +293,10 @@ _FREE_TIER_PARSER_MODEL: str = "openrouter/google/gemma-4-31b-it:free"
 def _build_parser_llm() -> GeneralLlm:
     """The parser in effect: the free-tier model when its flag is set, else the paid Luna slot."""
     if forecaster_free_tier_enabled():
+        model = resolve_free_slug(_FREE_TIER_PARSER_MODEL)
         return GeneralLlm(
-            model=_FREE_TIER_PARSER_MODEL,
-            metadata=llm_call_metadata("parser", plain_llm_key_alias(_FREE_TIER_PARSER_MODEL)),
+            model=model,
+            metadata=llm_call_metadata("parser", plain_llm_key_alias(model)),
             **UTILITY_MODEL_CONFIG,
         )
     return build_llm_with_openrouter_fallback(
@@ -393,9 +432,60 @@ MARKET_QUERY_AUTHOR_LLM_CONFIG: dict = {
 # Per-instance override so PARSER_LLM keeps its allowed_tries=3.
 # 2026-09-22: terra -> gpt-6-sol. Terra has no GPT-6 successor, so every Terra role
 # moves to Sol 6 at the same (low) effort it ran at.
-DISAGREEMENT_ANALYZER_LLM: GeneralLlm = build_llm_with_openrouter_fallback(
-    "openrouter/openai/gpt-6-sol",
-    role="crux_analyzer",
-    reasoning={"effort": "low"},
-    **{**UTILITY_MODEL_CONFIG, "allowed_tries": 1},
-)
+def _build_disagreement_analyzer_llm() -> GeneralLlm:
+    """The crux analyzer; a builder for the same reason as ``_build_summarizer_llm``."""
+    return build_llm_with_openrouter_fallback(
+        "openrouter/openai/gpt-6-sol",
+        role="crux_analyzer",
+        reasoning={"effort": "low"},
+        **{**UTILITY_MODEL_CONFIG, "allowed_tries": 1},
+    )
+
+
+DISAGREEMENT_ANALYZER_LLM: GeneralLlm = _build_disagreement_analyzer_llm()
+
+
+# --- Self-healing free roster (docs/constants.md "Self-healing free roster") ---
+
+
+def free_roster_roles() -> list[FreeRole]:
+    """The free slugs this process would run, by role, for the run-start list check.
+
+    Empty when neither free switch is on, so a funded run never reads the list. The parser and the
+    support roles share one slug today; they are checked once, as ``support``, so one dead slug
+    logs one swap.
+    """
+    roles: list[FreeRole] = []
+    support: list[str] = []
+    if forecaster_free_tier_enabled():
+        roles.append(
+            FreeRole(
+                role="forecaster",
+                configured=[model for model, _ in _FREE_TIER_FORECASTER_SLOTS],
+                fallbacks=_FREE_TIER_FORECASTER_FALLBACKS,
+            )
+        )
+        support.append(_FREE_TIER_PARSER_MODEL)
+    if support_model_route() == SUPPORT_ROUTE_FREE and FREE_TIER_SUPPORT_MODEL not in support:
+        support.append(FREE_TIER_SUPPORT_MODEL)
+    if support:
+        roles.append(FreeRole(role="support", configured=support, fallbacks=FREE_TIER_SUPPORT_MODEL_FALLBACKS))
+    return roles
+
+
+def build_free_tier_run_llms() -> dict[str, Any]:
+    """The run's forecasters, parser, summarizer and analyzer, rebuilt AFTER the run-start check.
+
+    The module singletons above were built at import, before the check could swap anything, so
+    ``cli.main`` takes these instead when the check swapped a slug. Every other role (stacker and
+    its fallback) has no free slug and keeps its singleton; call-time support builders resolve the
+    swap themselves (``fallback_openrouter._build_free_support_llm``).
+    """
+    summarizer = _build_summarizer_llm()
+    return {
+        "forecasters": _build_forecaster_llms(),
+        "parser": _build_parser_llm(),
+        "summarizer": summarizer,
+        "researcher": summarizer,
+        "analyzer": _build_disagreement_analyzer_llm(),
+    }

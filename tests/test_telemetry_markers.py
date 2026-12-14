@@ -3830,3 +3830,59 @@ class TestMarkerNotInsideNoqaDirective:
             "into its own trailing comment (`# noqa: <codes>  # HARNESS-SCAN-EXEMPT-<kind>  # <reason>`):\n"
             + "\n".join(offenders)
         )
+
+
+class TestFreeRosterAndResearchHealthMarkers:
+    """The four 2026-12-14 markers, each line in the exact shape its emitter logs it (free_roster.py,
+    research/orchestrator.py); the Kira scheduler reads three of them for its AMBER verdict."""
+
+    def test_free_roster_swap(self):
+        rec = _parse_one(
+            "2026-12-14 10:03:01,000 - metaculus_bot.free_roster - WARNING - FREE_ROSTER_SWAP: role=forecaster "
+            "configured=openrouter/qwen/qwen3.8-27b:free replacement=openrouter/meta/muse-ember-1.1:free"
+        )
+        assert rec["marker"] == "free_roster_swap"
+        assert (rec["role"], rec["configured"], rec["replacement"]) == (
+            "forecaster",
+            "openrouter/qwen/qwen3.8-27b:free",
+            "openrouter/meta/muse-ember-1.1:free",
+        )
+
+    def test_free_roster_swap_with_nothing_left_reads_none(self):
+        rec = _parse_one(
+            "FREE_ROSTER_SWAP: role=support configured=openrouter/google/gemma-4-31b-it:free replacement=none"
+        )
+        assert rec["replacement"] is None
+
+    def test_free_roster_check_both_shapes(self):
+        ok = _parse_one("FREE_ROSTER_CHECK: status=ok listed=468 checked=4 swaps=1")
+        assert (ok["marker"], ok["status"], ok["listed"], ok["checked"], ok["swaps"]) == (
+            "free_roster_check",
+            "ok",
+            468,
+            4,
+            1,
+        )
+        down = _parse_one("FREE_ROSTER_CHECK: status=unavailable error=ConnectError")
+        assert (down["status"], down["error"], down["swaps"]) == ("unavailable", "ConnectError", None)
+
+    def test_research_primary(self):
+        rec = _parse_one(
+            "2026-12-14 10:04:02,380 - metaculus_bot.research.orchestrator - INFO - "
+            "RESEARCH_PRIMARY: question=47197 provider=asknews status=errored"
+        )
+        assert (rec["marker"], rec["qid"], rec["provider"], rec["status"]) == (
+            "research_primary",
+            47197,
+            "asknews",
+            "errored",
+        )
+        assert rec["qid_kind"] == "question_id"
+
+    def test_research_fallback_skipped(self):
+        rec = _parse_one("RESEARCH_FALLBACK_SKIPPED: provider=asknews reason=zero_credit_mode")
+        assert (rec["marker"], rec["provider"], rec["reason"]) == (
+            "research_fallback_skipped",
+            "asknews",
+            "zero_credit_mode",
+        )

@@ -625,3 +625,80 @@ class TestPerplexityMarketOddsPolicy:
         prompt = await self._orchestrator_prompt(question, base_llms, is_benchmarking=False)
 
         assert not any(line.startswith(" ") for line in prompt.split("\n")), prompt
+
+
+class TestZeroCreditModeNeverSpendsOnTheFallback:
+    """2026-12-11: AskNews answered 402 (wallet depleted) and the fallback then asked a PAID Perplexity
+    model on the unfunded OpenRouter key for 65,536 tokens; only the key's tiny balance refused it.
+    Under the free tier (the zero-credit posture) every fallback rung is skipped with a marker."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("present_key", ["OPENROUTER_API_KEY", "PERPLEXITY_API_KEY", "EXA_API_KEY"])
+    async def test_no_rung_is_called_and_the_skip_is_marked(
+        self, monkeypatch, question, base_llms, caplog, present_key: str
+    ) -> None:
+        bot = TemplateForecaster(llms=base_llms, aggregation_strategy=AggregationStrategy.MEAN)
+        failing = AsyncMock(side_effect=RuntimeError("402001 - Your wallet balance is depleted"))
+        monkeypatch.setattr(bot._research, "_select_research_providers", lambda fast_path=False: [(failing, "asknews")])
+        perplexity = AsyncMock(return_value="paid prose")
+        exa = AsyncMock(return_value="paid prose")
+        monkeypatch.setattr(bot._research, "_call_perplexity", perplexity)
+        monkeypatch.setattr(bot._research, "_call_exa_smart_searcher", exa)
+        for key in ("OPENROUTER_API_KEY", "PERPLEXITY_API_KEY", "EXA_API_KEY"):
+            monkeypatch.delenv(key, raising=False)
+        monkeypatch.setenv(present_key, "token")
+        monkeypatch.setenv("FORECASTER_FREE_TIER_ENABLED", "true")
+
+        with caplog.at_level("WARNING", logger="metaculus_bot.research.orchestrator"):
+            result = await bot.run_research(question)
+
+        perplexity.assert_not_awaited()
+        exa.assert_not_awaited()
+        assert "paid prose" not in result
+        assert "RESEARCH_FALLBACK_SKIPPED: provider=asknews reason=zero_credit_mode" in caplog.text
+        block = bot._research.pop_provider_diagnostics(question.id_of_question)
+        assert "- asknews: errored | 0 chars |" in block, "a skipped fallback leaves AskNews an honest error"
+
+    @pytest.mark.asyncio
+    async def test_a_funded_run_still_falls_back(self, monkeypatch, question, base_llms) -> None:
+        bot = TemplateForecaster(llms=base_llms, aggregation_strategy=AggregationStrategy.MEAN)
+        failing = AsyncMock(side_effect=RuntimeError("primary failure"))
+        monkeypatch.setattr(bot._research, "_select_research_providers", lambda fast_path=False: [(failing, "asknews")])
+        fallback = AsyncMock(return_value="fallback research")
+        monkeypatch.setattr(bot._research, "_call_perplexity", fallback)
+        monkeypatch.setenv("OPENROUTER_API_KEY", "token")
+        monkeypatch.setenv("FORECASTER_FREE_TIER_ENABLED", "false")
+
+        assert "fallback research" in await bot.run_research(question)
+        fallback.assert_awaited_once()
+
+
+class TestResearchPrimaryMarker:
+    """One RESEARCH_PRIMARY line per question; the Kira scheduler reads a run of ``errored`` as research down."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("primary", "expected_status"),
+        [
+            (AsyncMock(side_effect=RuntimeError("402001 - Your wallet balance is depleted")), "errored"),
+            (AsyncMock(return_value="news prose"), "ok"),
+        ],
+    )
+    async def test_the_primary_outcome_is_logged(
+        self, monkeypatch, question, base_llms, caplog, primary, expected_status: str
+    ) -> None:
+        bot = TemplateForecaster(
+            llms=base_llms, aggregation_strategy=AggregationStrategy.MEAN, allow_research_fallback=False
+        )
+        monkeypatch.setattr(bot._research, "_select_research_provider", lambda: (primary, "perplexity"))
+        with caplog.at_level("INFO", logger="metaculus_bot.research.orchestrator"):
+            await bot.run_research(question)
+        assert f"RESEARCH_PRIMARY: question=999 provider=perplexity status={expected_status}" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_no_primary_logs_no_marker(self, monkeypatch, question, base_llms, caplog) -> None:
+        bot = TemplateForecaster(llms=base_llms, aggregation_strategy=AggregationStrategy.MEAN)
+        monkeypatch.setattr(bot._research, "_select_research_provider", lambda: (AsyncMock(return_value=""), "none"))
+        with caplog.at_level("INFO", logger="metaculus_bot.research.orchestrator"):
+            await bot.run_research(question)
+        assert "RESEARCH_PRIMARY" not in caplog.text

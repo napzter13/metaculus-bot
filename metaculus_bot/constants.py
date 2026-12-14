@@ -256,6 +256,19 @@ SUPPORT_ROUTE_PAID: str = "paid"
 SUPPORT_ROUTE_FREE: str = "free"
 # The repo's own bake-off-winning free extractor; 262k window, 32k output. Receipt: "support_model_route".
 FREE_TIER_SUPPORT_MODEL: str = "openrouter/google/gemma-4-31b-it:free"
+# Ordered stand-ins when the public model list drops FREE_TIER_SUPPORT_MODEL (support roles and the free
+# parser alike), each capping completions at or above UTILITY_MODEL_CONFIG's 32k. lightning first: it
+# forecast cleanly in the 2026-12-14 probe; gemma-4-26b lost the parser bake-off (nulls) but beats a dead
+# slug. Receipt: docs/constants.md "Self-healing free roster".
+FREE_TIER_SUPPORT_MODEL_FALLBACKS: tuple[str, ...] = (
+    "openrouter/nvidia/nemotron-3.5-lightning:free",
+    "openrouter/google/gemma-4-26b-a4b-it:free",
+    "openrouter/z-ai/glm-5.3:free",
+)
+# OpenRouter's public model list: no key, no cost. The run-start free-roster check reads it.
+OPENROUTER_MODELS_URL: str = "https://openrouter.ai/api/v1/models"
+# Bounded so a slow list read costs a run seconds, not its slot; on timeout the configured roster runs.
+FREE_ROSTER_LIST_TIMEOUT_S: float = 20.0
 # Text in, text out: none needs the model's own web search. Receipt: docs/constants.md "support_model_route".
 FREE_ROUTABLE_SUPPORT_ROLES: frozenset[str] = frozenset(
     {

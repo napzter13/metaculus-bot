@@ -252,6 +252,14 @@ orders by cost, because it only ever fires after AskNews has already failed.
 It selects the first fallback with credentials; failure of that selected provider
 does not advance to another fallback.
 
+**Zero-credit mode skips the fallback entirely.** Every rung is a paid call, so while
+`FORECASTER_FREE_TIER_ENABLED` is on (the posture of a bot whose keys hold no credit) no rung is
+tried: the orchestrator logs `RESEARCH_FALLBACK_SKIPPED: provider=asknews reason=zero_credit_mode`
+and AskNews is recorded as `errored`. There is no free substitute on purpose: no free model has
+web search, so one would answer from stale training data dressed as news. On 2026-12-11 the AskNews
+wallet was empty and each question asked OpenRouter-Perplexity for 65,536 tokens on the unfunded key,
+refused only because the key held a few cents.
+
 One AskNews error is treated specially: a `403011` "subscription is not currently
 active" signature (`is_asknews_subscription_error`, `research/providers.py`) is
 logged as `inactive` (an expected off-season state), not `errored`, so it doesn't

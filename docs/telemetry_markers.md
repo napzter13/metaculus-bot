@@ -76,6 +76,10 @@ incidents behind the design.
 | `RUN_ALERTABLE_SUMMARY` (matches the log line `Run completed ... with N alertable ...`) | `cli.py` | The end-of-run alertable breakdown, emitted on every path. |
 | `ONLY_POSTS` | `cli.py:_tournament_source` | The `--only-posts` smoke filter, one line per run that set it. |
 | `TRANSIENT_NETWORK_SKIP` | `cli.py:_skip_run_for_transient_network` | A run skipped (exit 0) because DNS, connect or a timeout failed in the identity preflight or the question fetch. |
+| `FREE_ROSTER_SWAP` | `free_roster.py:check_free_roster` | Run-start WARNING: a configured `:free` slug is missing from OpenRouter's public model list and runs as a listed stand-in (or `none`). Alertable: the Kira scheduler shows AMBER. |
+| `FREE_ROSTER_CHECK` | `free_roster.py:check_free_roster` | Run-start: whether the free-roster check read the model list (`ok`) or kept the configured roster (`unavailable`). |
+| `RESEARCH_PRIMARY` | `research/orchestrator.py:_log_primary_outcome` | Per question: the primary research provider's status. A run of `errored` is "research down" (AMBER on Kira). |
+| `RESEARCH_FALLBACK_SKIPPED` | `research/orchestrator.py:_attempt_research_fallback` | Per question: AskNews failed and the paid fallback was skipped because the free tier (zero-credit posture) is on. |
 | `QUESTION_CAP_FORFEIT` | `forecaster.py:forecast_questions` | The `max_questions_per_run` cap. |
 | `SKIP_GUARD_UNREADABLE` | `forecaster.py:_drop_questions_with_unreadable_forecast_history` | Per-question WARNING: the re-spend guard could not read `my_forecasts`, so the question was dropped rather than treated as never forecast. |
 | `GEMINI_UNGROUNDED_SUPPRESSED` | `research/gemini_search.py:_format_grounded_response` | Gemini grounded-search suppression. |
@@ -1166,6 +1170,43 @@ DNS, connect, reset or timeout). A TLS failure and any HTTP status stay hard fai
 that answered wrongly is what the identity preflight exists to catch. Run-level, so no question ref.
 The Kira scheduler counts these across slots (docs/KIRA-SETUP.md "Network blips"); without the marker a
 skipped slot is indistinguishable from an idle one.
+
+### FREE_ROSTER_SWAP
+
+One WARNING per configured `:free` slug that OpenRouter's public model list (`OPENROUTER_MODELS_URL`, no
+key) does not carry at run start (`free_roster.py:check_free_roster`, called from `cli.main` before the
+bot is built). `role` is `forecaster` or `support` (the free parser and every free support role share one
+slug, checked once); `configured` is the slug in `llm_configs.py` / `constants.py`; `replacement` is the
+listed stand-in from the role's ordered fallback list, or `none` when no listed fallback is left (the
+slot then runs as configured and fails on its own). Run-level, so no question ref. The Kira scheduler
+keeps the latest checked run's swaps and reports AMBER ("free roster swapped a->b") until a run's check
+swaps nothing, which means the roster in code was fixed. Added 2026-12-14 after two of three free
+forecaster slots went dark (qwen3.8-27b:free answered only on 2026-10-05, nemotron-3-super:free stopped
+on 2026-10-20) and the bot published on one model for eight weeks.
+
+### FREE_ROSTER_CHECK
+
+The run-start check's outcome: `status=ok listed=<ids on the list> checked=<slugs checked> swaps=<n>`, or
+`status=unavailable error=<class>` when the list could not be read, in which case the configured roster
+runs unchanged and the scheduler keeps its last known swaps. Not emitted at all on a funded run (no free
+role, no list read).
+
+### RESEARCH_PRIMARY
+
+Per question, the primary research provider's `ProviderResult.status` (`ok`, `fallback`, `empty`,
+`errored`, `inactive`, `deadline`), from `research/orchestrator.py:_log_primary_outcome` beside the
+provider-diagnostics block. Not emitted when no primary was selected, or on a cached-research hit. The
+Kira scheduler calls a run whose every line is `errored` "research down" and reports AMBER until a run
+shows the primary answering again (docs/KIRA-SETUP.md "Run quality").
+
+### RESEARCH_FALLBACK_SKIPPED
+
+Per question, a WARNING when AskNews failed and the runtime fallback (OpenRouter-Perplexity, direct
+Perplexity, Exa: all paid) was NOT tried because `FORECASTER_FREE_TIER_ENABLED` is on, the zero-credit
+posture (docs/research.md "AskNews fallback (primary-only)"). AskNews is then recorded as `errored`,
+never as a fallback. Added 2026-12-14: with the AskNews wallet empty, every question asked a paid model
+on the unfunded OpenRouter key for 65,536 tokens and was refused only because the key's balance was a
+few cents.
 
 ### QUESTION_CAP_FORFEIT
 

@@ -44,6 +44,7 @@ from metaculus_bot.constants import (
     RESOLUTION_SOURCE_ENABLED_ENV,
     TS_ANCHOR_ENABLED_ENV,
     env_flag_enabled,
+    forecaster_free_tier_enabled,
 )
 from metaculus_bot.fallback_openrouter import _record_deprecation_if_matched
 from metaculus_bot.prompts import OUTSIDE_VENUE_MARKET_ODDS_POLICY
@@ -113,6 +114,15 @@ class ResearchOrchestrator:
         # Off-fast-path budget thinning, deduped. See docs/research.md "Orchestrator implementation notes".
         self.research_budget_cut_count: int = 0
         self._research_budget_cut_seen: set[object] = set()
+        # The primary provider's name once a question has selected it (None: none selected, no marker).
+        self._primary_name: str | None = None
+
+    def _log_primary_outcome(self, qid: int | None, provider_results: list[ProviderResult]) -> None:
+        """One ``RESEARCH_PRIMARY`` line per question: the Kira scheduler turns a run whose every line
+        says ``errored`` into an AMBER "research down" status (docs/telemetry_markers.md)."""
+        primary = next((pr for pr in provider_results if pr.name == self._primary_name), None)
+        if primary is not None:
+            logger.info("RESEARCH_PRIMARY: question=%s provider=%s status=%s", qid, primary.name, primary.status)
 
     def _record_research_budget_cut(self, question: MetaculusQuestion, *, fast_path: bool) -> None:
         """Count one question's budget-driven research degradation, once, off the fast path."""
@@ -166,6 +176,7 @@ class ResearchOrchestrator:
             # Deliberately kept out of the returned research. See docs/research.md "Orchestrator implementation notes".
             diagnostics_block = format_provider_diagnostics_block(provider_results)
             qid = getattr(question, "id_of_question", None)
+            self._log_primary_outcome(qid, provider_results)
             if diagnostics_block:
                 logger.info(f"Provider diagnostics for URL {question.page_url}:\n{diagnostics_block}")
                 if qid is not None:
@@ -256,6 +267,8 @@ class ResearchOrchestrator:
         primary, primary_name = self._select_research_provider()
         if primary_name != "none":
             providers.append((primary, primary_name))
+            # Credential-driven, so one value for every question of the run; RESEARCH_PRIMARY reads it.
+            self._primary_name = primary_name
 
         if not fast_path and env_flag_enabled(NATIVE_SEARCH_ENABLED_ENV):
             model = os.getenv(NATIVE_SEARCH_MODEL_ENV)
@@ -494,6 +507,11 @@ class ResearchOrchestrator:
         that actually answered; rendering it as AskNews mislabeled the source in the
         published comment and in the archive.
         """
+        # Every rung is a paid call, and the free tier is the zero-credit posture: skip, never spend.
+        # See docs/research.md "AskNews fallback (primary-only)".
+        if forecaster_free_tier_enabled():
+            logger.warning("RESEARCH_FALLBACK_SKIPPED: provider=asknews reason=zero_credit_mode")
+            return (None, None)
         # Ordered by cost, not index quality. See docs/research.md "AskNews fallback (primary-only)".
         try:
             if os.getenv(OPENROUTER_API_KEY_ENV):

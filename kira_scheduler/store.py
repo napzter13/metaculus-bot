@@ -28,6 +28,15 @@ _RAW_RESEARCH_PREFIX = "raw_research_"
 _SUMMARY_RE = re.compile(r"CREDIT_RUN_SUMMARY:.*?n_questions=(\d+).*?charged_usd=([0-9.]+)")
 _DEGRADED_RE = re.compile(r"Run completed with \d+ alertable degradation event")
 _TRANSIENT_RE = re.compile(r"TRANSIENT_NETWORK_SKIP:\s*stage=(?P<stage>\S+)\s+error=(?P<error>\S+)")
+# Run-quality markers (docs/telemetry_markers.md). A question that published logs FORECASTERS_SURVIVED;
+# one that fell below the publish floor logs the "Only k/n forecasters succeeded" ERROR instead.
+_SURVIVED_RE = re.compile(r"FORECASTERS_SURVIVED:\s*question=\S+\s+survived=(\d+)/(\d+)")
+_UNPUBLISHED_RE = re.compile(r"Only (\d+)/(\d+) forecasters succeeded for Q ")
+_PRIMARY_RE = re.compile(r"RESEARCH_PRIMARY:\s*question=\S+\s+provider=(?P<provider>\S+)\s+status=(?P<status>\S+)")
+_ROSTER_CHECK_RE = re.compile(r"FREE_ROSTER_CHECK:\s*status=(?P<status>\S+)")
+_ROSTER_SWAP_RE = re.compile(
+    r"FREE_ROSTER_SWAP:\s*role=(?P<role>\S+)\s+configured=(?P<configured>\S+)\s+replacement=(?P<replacement>\S+)"
+)
 
 
 def write_text_atomic(path: Path, text: str) -> None:
@@ -121,6 +130,39 @@ def summarize_log(path: Path) -> dict[str, Any]:
         # The bot skipped the run (exit 0) because DNS, connect or a timeout failed: a network blip.
         "transient": transient.groupdict() if transient else None,
     }
+
+
+def scan_quality(path: Path) -> dict[str, Any]:
+    """The run-quality facts in a finished run's WHOLE log (not the tail: a long run's early questions
+    would fall outside it), in log order.
+
+    ``survival``: ``(survived, configured)`` per question that reached the forecaster fan-out.
+    ``primary``: ``(provider, status)`` per question's primary research provider. ``roster_checked``:
+    the run-start free-roster check read the model list; ``roster_swaps``: ``configured->replacement``.
+    """
+    survival: list[tuple[int, int]] = []
+    primary: list[tuple[str, str]] = []
+    swaps: list[str] = []
+    checked = False
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if (match := _SURVIVED_RE.search(line) or _UNPUBLISHED_RE.search(line)) is not None:
+                    survival.append((int(match.group(1)), int(match.group(2))))
+                elif (match := _PRIMARY_RE.search(line)) is not None:
+                    primary.append((match["provider"], match["status"]))
+                elif (match := _ROSTER_SWAP_RE.search(line)) is not None:
+                    swaps.append(f"{_short_slug(match['configured'])}->{_short_slug(match['replacement'])}")
+                elif (match := _ROSTER_CHECK_RE.search(line)) is not None:
+                    checked = checked or match["status"] == "ok"
+    except OSError:
+        pass
+    return {"survival": survival, "primary": primary, "roster_checked": checked, "roster_swaps": swaps}
+
+
+def _short_slug(slug: str) -> str:
+    """``openrouter/z-ai/glm-5.3:free`` -> ``glm-5.3``: the status summary has 200 characters."""
+    return slug.rsplit("/", 1)[-1].removesuffix(":free")
 
 
 def prune_old(root: Path, *, now: float | None = None, days: int = RETENTION_DAYS, suffix: str | None = None) -> int:

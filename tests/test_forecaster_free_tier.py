@@ -53,15 +53,18 @@ def test_the_free_roster_is_these_three_and_never_the_model_openrouter_blocks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """thinkingmachines/inkling:free answered 403 "only available on agentic harnesses" on every call
-    (27 of 27 forecasts failed in week one), so the roster is pinned and that slug is named as banned."""
+    (27 of 27 forecasts failed in week one), so the roster is pinned and that slug is named as banned,
+    as are the two slots that went dark after it (one model of three forecast from 2026-10-20)."""
     monkeypatch.setenv(FORECASTER_FREE_TIER_ENABLED_ENV, "true")
     models = [llm.model for llm in llm_configs._build_forecaster_llms()]
     assert models == [
         "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
-        "openrouter/qwen/qwen3.8-27b:free",
-        "openrouter/nvidia/nemotron-3-super-120b-a12b:free",
+        "openrouter/meta/muse-ember-1.1:free",
+        "openrouter/nvidia/nemotron-3.5-super-vl:free",
     ]
     assert not any("inkling" in model for model in models)
+    # 404 "unavailable for free" and gone from the model list by 2026-12-14 (docs/roster_history.md).
+    assert not any("qwen3.8-27b" in model or "nemotron-3-super-120b" in model for model in models)
 
 
 def test_free_tier_swaps_three_free_forecasters_off_the_donated_key(monkeypatch: pytest.MonkeyPatch) -> None:

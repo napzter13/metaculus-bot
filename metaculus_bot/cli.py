@@ -46,6 +46,7 @@ from metaculus_bot.fallback_openrouter import (
 )
 from metaculus_bot.fetch_hardening import apply_fetch_hardening
 from metaculus_bot.forecaster import TemplateForecaster
+from metaculus_bot.free_roster import check_free_roster
 from metaculus_bot.http_status import is_transient_network_error
 from metaculus_bot.llm_configs import (
     DISAGREEMENT_ANALYZER_LLM,
@@ -54,6 +55,8 @@ from metaculus_bot.llm_configs import (
     RESEARCHER_LLM,
     STACKER_LLM,
     SUMMARIZER_LLM,
+    build_free_tier_run_llms,
+    free_roster_roles,
 )
 from metaculus_bot.mantic import (
     build_mantic_client,
@@ -416,6 +419,26 @@ def _check_tournament_dates(run_mode: RunMode) -> bool:
     return False
 
 
+def _run_llms() -> dict[str, Any]:
+    """The bot's LLMs for this run, after the run-start free-roster check.
+
+    Free slugs OpenRouter has delisted run as their listed stand-ins, rebuilt here because the module
+    singletons were built at import, before the check. See docs/constants.md "Self-healing free roster".
+    dict[str, Any] because "forecasters" holds a list the parent's invariant annotation cannot express.
+    """
+    llms: dict[str, Any] = {
+        "forecasters": FORECASTER_LLMS,
+        "stacker": STACKER_LLM,
+        "analyzer": DISAGREEMENT_ANALYZER_LLM,
+        "summarizer": SUMMARIZER_LLM,
+        "parser": PARSER_LLM,
+        "researcher": RESEARCHER_LLM,
+    }
+    if any(swap.replacement for swap in check_free_roster(free_roster_roles())):
+        llms.update(build_free_tier_run_llms())
+    return llms
+
+
 def main() -> None:
     """Command-line entry-point for running the TemplateForecaster.
 
@@ -446,15 +469,7 @@ def main() -> None:
         )
         research_sink = research_writer.record
 
-    # dict[str, Any] because "forecasters" holds a list the parent's invariant annotation cannot express.
-    llms: dict[str, Any] = {
-        "forecasters": FORECASTER_LLMS,
-        "stacker": STACKER_LLM,
-        "analyzer": DISAGREEMENT_ANALYZER_LLM,
-        "summarizer": SUMMARIZER_LLM,
-        "parser": PARSER_LLM,
-        "researcher": RESEARCHER_LLM,
-    }
+    llms = _run_llms()
     # Built after _configure_process, so the key check and identity preflight pass before the token is read.
     metaculus_client = build_mantic_client() if run_mode == "mantic" else None
     if metaculus_client is not None:

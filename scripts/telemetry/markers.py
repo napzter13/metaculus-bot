@@ -609,6 +609,36 @@ MARKER_SPECS: list[MarkerSpec] = [
         re.compile(r"TRANSIENT_NETWORK_SKIP:\s*stage=(?P<stage>\S+)\s+error=(?P<error>\S+)"),
     ),
     MarkerSpec(
+        "free_roster_swap",
+        # Why: a delisted free slug ran as a stand-in; the roster in code is stale. Receipt: docs/telemetry_markers.md "FREE_ROSTER_SWAP".
+        re.compile(
+            r"FREE_ROSTER_SWAP:\s*role=(?P<role>\S+)\s+configured=(?P<configured>\S+)"
+            r"\s+replacement=(?P<replacement>\S+)"
+        ),
+    ),
+    MarkerSpec(
+        "free_roster_check",
+        # Why: says whether the run-start list check could read the list at all. Receipt: docs/telemetry_markers.md "FREE_ROSTER_CHECK".
+        re.compile(
+            r"FREE_ROSTER_CHECK:\s*status=(?P<status>\S+)"
+            r"(?:\s+error=(?P<error>\S+))?(?:\s+listed=(?P<listed>\d+)\s+checked=(?P<checked>\d+)"
+            r"\s+swaps=(?P<swaps>\d+))?"
+        ),
+    ),
+    MarkerSpec(
+        "research_primary",
+        # Why: per-question primary outcome; a run of errored is research down. Receipt: docs/telemetry_markers.md "RESEARCH_PRIMARY".
+        re.compile(
+            r"RESEARCH_PRIMARY:\s*question=(?P<question>\S+)\s+provider=(?P<provider>\S+)\s+status=(?P<status>\S+)"
+        ),
+        qid_kind=QID_KIND_QUESTION_ID,  # orchestrator.py passes question.id_of_question
+    ),
+    MarkerSpec(
+        "research_fallback_skipped",
+        # Why: the only trace of a paid fallback NOT made. Receipt: docs/telemetry_markers.md "RESEARCH_FALLBACK_SKIPPED".
+        re.compile(r"RESEARCH_FALLBACK_SKIPPED:\s*provider=(?P<provider>\S+)\s+reason=(?P<reason>\S+)"),
+    ),
+    MarkerSpec(
         "question_cap_forfeit",
         # Why: each row is a paid forecast never made. Receipt: docs/telemetry_markers.md "QUESTION_CAP_FORFEIT".
         re.compile(

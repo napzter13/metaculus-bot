@@ -188,7 +188,9 @@ It swaps both the forecasters and the parser, because a forecast whose percentil
 extracted is no forecast. Everything else stays paid: the research providers, the AskNews
 summarizer, native search and gap-fill. Without their keys or credits they degrade on their own
 (fail soft, empty return plus a loss token), so a free-tier run is thin on research by
-construction. The workflows read it as `${{ vars.FORECASTER_FREE_TIER_ENABLED || 'false' }}`, so
+construction. One paid path does not wait to fail: the AskNews runtime fallback (OpenRouter-Perplexity,
+Perplexity, Exa) is skipped outright under this flag, with a `RESEARCH_FALLBACK_SKIPPED` marker
+(docs/research.md "AskNews fallback (primary-only)"). The workflows read it as `${{ vars.FORECASTER_FREE_TIER_ENABLED || 'false' }}`, so
 the owner flips it under Settings, Secrets and variables, Actions, Variables, without a commit.
 
 It is a module-level roster swap rather than a third rung inside `FallbackOpenRouterLlm`. That
@@ -198,13 +200,40 @@ of constructed singletons, the flag is read at IMPORT, unlike the call-time key 
 setting it mid-process does nothing.
 
 The free slugs must never reach the donated key. Most `:free` variants are served by providers
-outside its allowed list and answer 404 "no allowed providers". The NVIDIA and Thinking Machines
+outside its allowed list and answer 404 "no allowed providers". The NVIDIA and Meta
 forecasters fall through `should_route_via_donated_key` naturally. The parser is Google-served, so
 it is built as a plain `GeneralLlm` explicitly. `tests/test_forecaster_free_tier.py` pins both.
 
-Limits: only `nemotron-3-super-120b-a12b:free` has been bake-off validated as a forecaster here.
-Free slugs are rate-limited upstream and capped per day by OpenRouter. Two of the three are NVIDIA.
-Turn the flag off the day credits land.
+Limits: no current free forecaster has been bake-off validated here (the one that was,
+`nemotron-3-super-120b-a12b:free`, was delisted; the 2026-12-14 replacements were each probed live once,
+docs/roster_history.md). Free slugs are rate-limited upstream, capped per day by OpenRouter and retired
+without notice (see "Self-healing free roster" below). Two of the three are NVIDIA. Turn the flag off the
+day credits land.
+
+### Self-healing free roster
+
+OpenRouter retires `:free` variants without notice, and a dead slot is not an error anyone sees: the
+member drops, the median of three becomes a median of two or one, and the run still publishes.
+`qwen/qwen3.8-27b:free` answered 404 "unavailable for free" from its first call (2026-10-05), and
+`nvidia/nemotron-3-super-120b-a12b:free` went the same way on 2026-10-20, so the bot published on one
+model until 2026-12-14.
+
+At run start (`cli.main`, before the bot is built) `free_roster.check_free_roster` reads
+`OPENROUTER_MODELS_URL`, OpenRouter's public model list (no key, free, `FREE_ROSTER_LIST_TIMEOUT_S`).
+Each configured free slug the list does not carry is replaced by the first entry of its role's ordered
+fallback list that IS listed and not already running: `_FREE_TIER_FORECASTER_FALLBACKS` in
+`llm_configs.py` for the forecasters, `FREE_TIER_SUPPORT_MODEL_FALLBACKS` here for the free parser and
+every free support role (one slug today, checked once as `support`). Each swap logs the alertable
+`FREE_ROSTER_SWAP` marker, which keeps the Kira status AMBER until the roster in code is fixed; with no
+listed fallback left the slot stays as configured and the marker says `replacement=none`. The run's
+forecasters, parser, summarizer and crux analyzer are rebuilt after the check
+(`llm_configs.build_free_tier_run_llms`); the call-time support roles resolve the swap in
+`fallback_openrouter._build_free_support_llm`.
+
+What it cannot do: a slug that is listed but refuses every call (inkling:free answered 403 while listed,
+2026-10-05) passes the check. The scheduler's survival streak (docs/KIRA-SETUP.md "Run quality") is
+what catches that. A list it cannot read changes nothing (`FREE_ROSTER_CHECK: status=unavailable`), and
+a funded run, with neither free switch on, never reads the list.
 
 ### support_model_route
 

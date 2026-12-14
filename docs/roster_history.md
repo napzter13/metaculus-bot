@@ -74,6 +74,39 @@ merge-to-main timestamp, not the authoring date. The same change adds the
 that flag is on, the published forecasts come from the free roster, a separate era of its own.
 The run logs' `Model:` lines tell the two apart.
 
+**2026-12-14 (napzter13 fork, free-tier roster repair): two dead free slots replaced, by live probe.**
+The bot's own Metaculus comments (540, every one read in full) show the free roster ran 3/3 only on
+2026-10-05, 09:44 to 14:43 UTC (five comments: `qwen/qwen3.8-27b:free` answered for those five hours
+and never again). `nvidia/nemotron-3-super-120b-a12b:free` last answered 2026-10-20 07:41 UTC. From
+2026-10-20 09:40 UTC every published forecast was `nemotron-3-ultra-550b-a55b:free` alone: 188
+tournament and 195 MiniBench questions (400-odd counting the intermittent 1/3 before), every one a
+"median" of one model while the status said green. On 2026-12-14 both dead slugs were off OpenRouter's
+public model list and answered 404 "This model is unavailable for free".
+
+The replacements were chosen by evidence, one live FREE call per candidate from inside the kira-earn
+container with the bot's own (unfunded) key, through the bot's own code: each slug built as a roster
+slot (`_forecaster_slot`), the bot's numeric prompt on question 47197 (snow cover on Christmas Day,
+closed 2026-12-11) with the research the bot persisted for it, under `FORECASTER_SOFT_DEADLINE` (600 s)
+with the production broad retry, then the bot's extraction ladder with the free parser. "Parse ok"
+means the fenced STRUCTURED FORECAST block parsed deterministically (`rung=block`), no parser LLM needed.
+
+| Model (`:free`) | Answered | Latency | Parse ok | Median (pct) | Note |
+|---|---|---|---|---|---|
+| `nvidia/nemotron-3-ultra-550b-a55b` (control, kept) | yes | 174.2 s | yes, block | 19.0 | |
+| `meta/muse-ember-1.1` | yes | 121.7 s | yes, block | 21.0 | new vendor; **slot 2** |
+| `nvidia/nemotron-3.5-super-vl` | yes | 76.8 s | yes, block | 28.5 | successor line of the one bake-off validated free forecaster; **slot 3** |
+| `nvidia/nemotron-3.5-lightning` | yes | 97.0 s | yes, block | 20.0 | fallback 1 |
+| `z-ai/glm-5.3` | no | 45.6 s | no | | 429 "rate-limited upstream" on all 4 tries; again on a retry 15 minutes later; fallback 2 |
+| `recursive/flint-v1.1` | no | 600.0 s | no | | ran into the wall; fallback 3 |
+
+Roster: `nemotron-3-ultra-550b-a55b:free` / `meta/muse-ember-1.1:free` / `nvidia/nemotron-3.5-super-vl:free`.
+Two of three are still NVIDIA; GLM would have been the third vendor but cannot get a call through today.
+The same change makes the free roster self-healing (docs/constants.md "Self-healing free roster"): at
+run start a slug missing from the public list runs as the next listed fallback above, with an alertable
+`FREE_ROSTER_SWAP` marker. One question is thin evidence of forecasting quality; it is evidence that
+each slot answers, in the bot's format, inside the wall, on the bot's key. A config-era boundary: read it
+at the merge-to-main timestamp.
+
 ## Support models
 
 A support model sits in one of two places, and the boundary is who builds the client. `llm_configs.py` holds the module-level `GeneralLlm` objects and config dicts, meaning every role the forecaster pipeline constructs once at import time; those are the four bullets below. `constants.py` holds a bare model-id string for each support role whose consuming module builds its own client at call time, kept beside that role's env-var name, timeout and price note; those are the list after them. The strings cannot be moved into `llm_configs.py`. `constants.py` is a foundation leaf under the pyproject import-linter contract, importing `llm_configs.py` from it is a genuine circular import through `fallback_openrouter.py`, and `llm_configs.py` reads no environment variables, which several of these roles need. `tests/test_model_name_locations.py` pins the full set of files allowed to hold a model-id literal, so neither list can quietly grow a third home.
