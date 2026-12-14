@@ -14,12 +14,15 @@ from collections.abc import Iterator
 
 import httpx
 import pytest
+from forecasting_tools import GeneralLlm
 
 from metaculus_bot import free_roster, llm_configs
 from metaculus_bot.constants import (
     FORECASTER_FREE_TIER_ENABLED_ENV,
     FREE_ROSTER_MIN_FREE_IDS,
     FREE_ROSTER_MIN_LISTED_IDS,
+    FREE_ROUTABLE_SUPPORT_ROLES,
+    FREE_TIER_FORECASTER_MODELS,
     FREE_TIER_STRUCTURED_SUPPORT_MODEL,
     FREE_TIER_STRUCTURED_SUPPORT_MODEL_FALLBACKS,
     FREE_TIER_SUPPORT_MODEL,
@@ -27,7 +30,13 @@ from metaculus_bot.constants import (
     OPENROUTER_MODELS_URL,
     SUPPORT_MODEL_ROUTE_ENV,
 )
-from metaculus_bot.fallback_openrouter import FallbackOpenRouterLlm, FreeSupportLlm, build_llm_with_openrouter_fallback
+from metaculus_bot.fallback_openrouter import (
+    FallbackOpenRouterLlm,
+    FreeSupportLlm,
+    NoFreeSupportModelError,
+    UnavailableFreeSupportLlm,
+    build_llm_with_openrouter_fallback,
+)
 from metaculus_bot.free_roster import FreeRole, check_free_roster, next_listed_free, plan_swaps, resolve_free_slug
 from metaculus_bot.research import page_digest
 
@@ -265,22 +274,30 @@ class TestWiredIntoTheBuilders:
         assert not isinstance(ranker, FallbackOpenRouterLlm)
         assert ranker.model == stand_in
 
-    def test_the_page_digest_runs_on_the_structured_model_and_heals_with_it(
+    def test_the_page_digest_runs_on_the_structured_model(
         self, free_mode: None, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """The digest's strict schema 404s on every gemma endpoint (2026-12-14): it must not run there."""
         # conftest stubs the digest's builder offline; this test reads the real one it builds with.
         monkeypatch.setattr(page_digest, "build_llm_with_openrouter_fallback", build_llm_with_openrouter_fallback)
-        assert page_digest._build_extractor().model == FREE_TIER_STRUCTURED_SUPPORT_MODEL
-        dead = FREE_TIER_STRUCTURED_SUPPORT_MODEL.removeprefix("openrouter/")
-        listed = _listed(*_CONFIGURED, FREE_TIER_SUPPORT_MODEL, *FREE_TIER_STRUCTURED_SUPPORT_MODEL_FALLBACKS) - {dead}
-        swaps = check_free_roster(llm_configs.free_roster_roles(), fetch=lambda: listed)
-        stand_in = FREE_TIER_STRUCTURED_SUPPORT_MODEL_FALLBACKS[0]
-        assert ("structured_support", stand_in) in {(s.role, s.replacement) for s in swaps}
         extractor = page_digest._build_extractor()
-        assert extractor.model == stand_in
         assert isinstance(extractor, FreeSupportLlm)
-        assert extractor.alternate_model == FREE_TIER_STRUCTURED_SUPPORT_MODEL_FALLBACKS[1]
+        assert extractor.model == FREE_TIER_STRUCTURED_SUPPORT_MODEL
+
+    def test_a_delisted_schema_model_heals_onto_its_own_kind(
+        self, free_mode: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """No structured stand-in qualifies today; given one, the schema kind heals from its own list only."""
+        monkeypatch.setattr(page_digest, "build_llm_with_openrouter_fallback", build_llm_with_openrouter_fallback)
+        capable = "openrouter/vendor/schema-capable:free"
+        monkeypatch.setattr(llm_configs, "FREE_TIER_STRUCTURED_SUPPORT_MODEL_FALLBACKS", (capable,))
+        every = {*FREE_TIER_FORECASTER_MODELS, FREE_TIER_SUPPORT_MODEL, *FREE_TIER_SUPPORT_MODEL_FALLBACKS, capable}
+        listed = _listed(*(every - {FREE_TIER_STRUCTURED_SUPPORT_MODEL}))  # glm-5.3 is a plain fallback too
+        swaps = check_free_roster(llm_configs.free_roster_roles(), fetch=lambda: listed)
+        assert ("structured_support", capable) in {(s.role, s.replacement) for s in swaps}
+        assert page_digest._build_extractor().model == capable
+        ranker = build_llm_with_openrouter_fallback("openrouter/openai/gpt-6-luna", role="market_ranker")
+        assert ranker.model == FREE_TIER_SUPPORT_MODEL, "the plain kind saw no swap"
 
     def test_a_schema_role_never_falls_to_a_plain_support_model(self, free_mode: None) -> None:
         schema = {"type": "json_schema", "json_schema": {"name": "x", "strict": True, "schema": {}}}
@@ -288,12 +305,120 @@ class TestWiredIntoTheBuilders:
             "openrouter/openai/gpt-6-sol", role="gap_fill_analyzer", response_format=schema
         )
         plain = build_llm_with_openrouter_fallback("openrouter/openai/gpt-6-luna", role="market_ranker")
-        assert analyzer.model == FREE_TIER_STRUCTURED_SUPPORT_MODEL
         assert isinstance(analyzer, FreeSupportLlm)
-        assert analyzer.alternate_model in FREE_TIER_STRUCTURED_SUPPORT_MODEL_FALLBACKS
-        assert plain.model == FREE_TIER_SUPPORT_MODEL
+        assert analyzer.model == FREE_TIER_STRUCTURED_SUPPORT_MODEL
+        assert analyzer.alternate_model is None, "no structured-capable stand-in outside the forecaster slots"
         assert isinstance(plain, FreeSupportLlm)
+        assert plain.model == FREE_TIER_SUPPORT_MODEL
         assert plain.alternate_model == FREE_TIER_SUPPORT_MODEL_FALLBACKS[0]
+
+
+_SCHEMA = {"type": "json_schema", "json_schema": {"name": "x", "strict": True, "schema": {}}}
+
+
+def _every_support_llm() -> list[GeneralLlm]:
+    """Every free-routed support role as it is built right now, plain and with a strict schema."""
+    built: list[GeneralLlm] = [llm_configs._build_parser_llm()]
+    for role in sorted(FREE_ROUTABLE_SUPPORT_ROLES):
+        built.append(build_llm_with_openrouter_fallback("openrouter/openai/gpt-6-luna", role=role))
+        built.append(
+            build_llm_with_openrouter_fallback("openrouter/openai/gpt-6-luna", role=role, response_format=_SCHEMA)
+        )
+    return built
+
+
+class TestSupportNeverOnAForecasterSlot:
+    """Review of 5438c41: helper traffic on a forecaster's slug spends the rate limit the forecasters need."""
+
+    def test_no_configured_support_slug_is_a_forecaster_slot(self) -> None:
+        support = {
+            FREE_TIER_SUPPORT_MODEL,
+            *FREE_TIER_SUPPORT_MODEL_FALLBACKS,
+            FREE_TIER_STRUCTURED_SUPPORT_MODEL,
+            *FREE_TIER_STRUCTURED_SUPPORT_MODEL_FALLBACKS,
+        }
+        assert not support & set(FREE_TIER_FORECASTER_MODELS)
+        assert [model for model, _ in llm_configs._FREE_TIER_FORECASTER_SLOTS] == list(FREE_TIER_FORECASTER_MODELS)
+
+    @pytest.mark.parametrize(
+        "delisted",
+        [
+            pytest.param((), id="nothing-swapped"),
+            pytest.param((FREE_TIER_FORECASTER_MODELS[0],), id="forecaster-onto-lightning"),
+            pytest.param(
+                (FREE_TIER_FORECASTER_MODELS[0], FREE_TIER_FORECASTER_MODELS[1], _FALLBACKS[0]),
+                id="forecaster-onto-glm",
+            ),
+        ],
+    )
+    def test_no_built_support_llm_or_stand_in_runs_on_a_live_forecaster(
+        self, free_mode: None, delisted: tuple[str, ...]
+    ) -> None:
+        every = {*FREE_TIER_FORECASTER_MODELS, *_FALLBACKS, FREE_TIER_SUPPORT_MODEL, *FREE_TIER_SUPPORT_MODEL_FALLBACKS}
+        listed = _listed(*(slug for slug in every | {FREE_TIER_STRUCTURED_SUPPORT_MODEL} if slug not in delisted))
+        check_free_roster(llm_configs.free_roster_roles(), fetch=lambda: listed)
+        live = {llm.model for llm in llm_configs.build_free_tier_run_llms()["forecasters"]}
+        assert len(live) == 3
+        for llm in _every_support_llm():
+            if isinstance(llm, UnavailableFreeSupportLlm):
+                continue
+            assert isinstance(llm, FreeSupportLlm)
+            assert llm.model not in live, llm.model
+            assert llm.alternate_model not in live, llm.alternate_model
+
+    @pytest.mark.asyncio
+    async def test_a_schema_role_whose_model_a_forecaster_took_fails_soft_at_once(
+        self, free_mode: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Two slots and lightning delisted: a forecaster heals onto glm-5.3, so the schema roles lose it."""
+        delisted = {FREE_TIER_FORECASTER_MODELS[0], FREE_TIER_FORECASTER_MODELS[1], _FALLBACKS[0]}
+        every = {*FREE_TIER_FORECASTER_MODELS, *_FALLBACKS, FREE_TIER_SUPPORT_MODEL, *FREE_TIER_SUPPORT_MODEL_FALLBACKS}
+        check_free_roster(llm_configs.free_roster_roles(), fetch=lambda: _listed(*(every - delisted)))
+        assert FREE_TIER_STRUCTURED_SUPPORT_MODEL in {
+            llm.model for llm in llm_configs.build_free_tier_run_llms()["forecasters"]
+        }
+
+        async def no_network(*_: object, **__: object) -> str:
+            raise AssertionError("an unavailable role makes no request")
+
+        monkeypatch.setattr(GeneralLlm, "invoke", no_network)
+        llm = build_llm_with_openrouter_fallback(
+            "openrouter/openai/gpt-6-sol", role="gap_fill_analyzer", response_format=_SCHEMA
+        )
+        assert isinstance(llm, UnavailableFreeSupportLlm)
+        with pytest.raises(NoFreeSupportModelError):
+            await llm.invoke("p")
+        # The page digest's own fail-soft catches it: an openai.APIError, the old 404's shape.
+        assert isinstance(
+            NoFreeSupportModelError(message="m", model="x", llm_provider="openrouter"),
+            page_digest._EXPECTED_CALL_FAILURES,
+        )
+
+    def test_forecaster_and_schema_roles_heal_independently(self, free_mode: None) -> None:
+        """One forecaster slot and the schema model delisted at once: each role heals from its own list only."""
+        dead_slot = FREE_TIER_FORECASTER_MODELS[0]
+        every = {*FREE_TIER_FORECASTER_MODELS, *_FALLBACKS, FREE_TIER_SUPPORT_MODEL, *FREE_TIER_SUPPORT_MODEL_FALLBACKS}
+        listed = _listed(*(every - {dead_slot, FREE_TIER_STRUCTURED_SUPPORT_MODEL}))
+        swaps = {
+            (s.role, s.configured): s.replacement
+            for s in check_free_roster(llm_configs.free_roster_roles(), fetch=lambda: listed)
+        }
+        assert swaps[("forecaster", dead_slot)] == _FALLBACKS[0]
+        assert swaps[("structured_support", FREE_TIER_STRUCTURED_SUPPORT_MODEL)] is None, "no structured stand-in"
+        assert resolve_free_slug(dead_slot, role="forecaster") == _FALLBACKS[0]
+        assert resolve_free_slug(dead_slot, role="structured_support") == dead_slot
+        assert (
+            resolve_free_slug(FREE_TIER_STRUCTURED_SUPPORT_MODEL, role="forecaster")
+            == FREE_TIER_STRUCTURED_SUPPORT_MODEL
+        )
+        assert [llm.model for llm in llm_configs.build_free_tier_run_llms()["forecasters"]] == [
+            _FALLBACKS[0],
+            *FREE_TIER_FORECASTER_MODELS[1:],
+        ]
+        plain = build_llm_with_openrouter_fallback("openrouter/openai/gpt-6-luna", role="market_ranker")
+        assert isinstance(plain, FreeSupportLlm)
+        assert plain.model == FREE_TIER_SUPPORT_MODEL, "the plain support role saw no swap"
+        assert plain.alternate_model != _FALLBACKS[0], "nor takes the slug the forecaster healed onto"
 
 
 class TestNextListedFree:

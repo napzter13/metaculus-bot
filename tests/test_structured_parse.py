@@ -13,6 +13,7 @@ Covers:
 
 from __future__ import annotations
 
+import asyncio
 import time
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -358,3 +359,70 @@ class TestListWrapperTable:
     def test_a_non_list_or_unknown_item_type_has_no_wrapper(self) -> None:
         assert sp._get_wrapper_type(BinaryPrediction) is None
         assert sp._get_wrapper_type(list[BinaryPrediction]) is None
+
+
+class TestTheSalvageFitsTheDeadline:
+    """Review of 5438c41: the constrained call must leave the plain parse time to land before the deadline."""
+
+    @pytest.mark.asyncio
+    async def test_no_deadline_keeps_the_full_cap(self, parser_llm):
+        constrained = _patch_build_constrained_llm('{"prediction_in_decimal": 0.42}')
+        with patch.object(sp, "_build_constrained_llm", return_value=constrained) as build_mock:
+            await parse_structured("text", BinaryPrediction, parser_llm)
+        assert build_mock.call_args.kwargs["timeout"] == sp.STRUCTURED_PARSE_CONSTRAINED_TIMEOUT_S
+
+    @pytest.mark.asyncio
+    async def test_a_near_deadline_shrinks_the_constrained_call(self, parser_llm):
+        constrained = _patch_build_constrained_llm('{"prediction_in_decimal": 0.42}')
+        left = sp.STRUCTURED_PARSE_FALLBACK_RESERVE_S + 40
+        with (
+            patch.object(sp, "_build_constrained_llm", return_value=constrained) as build_mock,
+            sp.parse_deadline(time.monotonic() + left),
+        ):
+            await parse_structured("text", BinaryPrediction, parser_llm)
+        timeout = build_mock.call_args.kwargs["timeout"]
+        assert 35 < timeout <= 40, "the call gets what is left after the plain parse's reserve"
+
+    @pytest.mark.asyncio
+    async def test_too_little_left_goes_straight_to_the_plain_parse(self, parser_llm):
+        fallback = AsyncMock(return_value=BinaryPrediction(prediction_in_decimal=0.3))
+        left = sp.STRUCTURED_PARSE_FALLBACK_RESERVE_S + sp.STRUCTURED_PARSE_MIN_CONSTRAINED_S - 5
+        with (
+            patch.object(sp, "_build_constrained_llm") as build_mock,
+            patch.object(sp, "structure_output", new=fallback),
+            sp.parse_deadline(time.monotonic() + left),
+        ):
+            result = await parse_structured("text", BinaryPrediction, parser_llm)
+        assert result.prediction_in_decimal == 0.3
+        build_mock.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_hung_constrained_call_is_cut_at_its_budget(self, parser_llm, monkeypatch: pytest.MonkeyPatch):
+        """The per-request timeout is litellm's; the wait_for is what actually holds the line."""
+        monkeypatch.setattr(sp, "STRUCTURED_PARSE_FALLBACK_RESERVE_S", 0.0)
+        monkeypatch.setattr(sp, "STRUCTURED_PARSE_MIN_CONSTRAINED_S", 0.01)
+
+        async def hang(*_: object, **__: object) -> str:
+            await asyncio.sleep(30)
+            return "{}"
+
+        constrained = MagicMock(spec=GeneralLlm)
+        constrained.invoke = hang
+        fallback = AsyncMock(return_value=BinaryPrediction(prediction_in_decimal=0.3))
+        started = time.monotonic()
+        with (
+            patch.object(sp, "_build_constrained_llm", return_value=constrained),
+            patch.object(sp, "structure_output", new=fallback),
+            sp.parse_deadline(time.monotonic() + 0.3),
+        ):
+            result = await parse_structured("text", BinaryPrediction, parser_llm)
+        assert result.prediction_in_decimal == 0.3
+        assert time.monotonic() - started < 10
+
+    def test_nested_deadlines_keep_the_earlier(self):
+        with sp.parse_deadline(100.0):
+            with sp.parse_deadline(200.0):
+                assert sp._PARSE_DEADLINE.get() == 100.0
+            with sp.parse_deadline(50.0):
+                assert sp._PARSE_DEADLINE.get() == 50.0
+        assert sp._PARSE_DEADLINE.get() is None

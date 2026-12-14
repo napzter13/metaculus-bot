@@ -191,6 +191,11 @@ def _is_archive(work_dir: Path, path: Path) -> bool:
     return relative.parts[0] == "research_outputs" or path.name.startswith(_RAW_RESEARCH_PREFIX)
 
 
+# The bot's shared GDELT request gate (research/gdelt.py: a lock file and a stamp file in the work dir): never
+# pruned, whatever their age, since a lock file deleted while one run holds it lets the next run lock a new one.
+_KEEP_PREFIX = "gdelt_gate"
+
+
 def _unlink(path: Path) -> bool:
     try:
         path.unlink()
@@ -218,7 +223,7 @@ def prune_work(work_dir: Path, *, now: float | None = None, max_archive_bytes: i
     kept_archive: list[tuple[float, int, Path]] = []
     for path in work_dir.rglob("*"):
         try:
-            if not path.is_file():
+            if not path.is_file() or path.name.startswith(_KEEP_PREFIX):
                 continue
             stat = path.stat()
         except OSError:

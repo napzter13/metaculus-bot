@@ -16,7 +16,7 @@ import litellm.exceptions
 import pytest
 from forecasting_tools import GeneralLlm
 
-from metaculus_bot import free_roster
+from metaculus_bot import fallback_openrouter, free_roster
 from metaculus_bot.constants import (
     FREE_TIER_STRUCTURED_SUPPORT_MODEL,
     FREE_TIER_STRUCTURED_SUPPORT_MODEL_FALLBACKS,
@@ -90,22 +90,14 @@ async def test_a_429_retries_once_on_the_next_support_model(
     ]
 
 
-async def test_the_stand_in_keeps_the_roles_wall_and_schema(calls: dict[str, Any]) -> None:
-    schema = {"type": "json_schema", "json_schema": {"name": "x", "strict": True, "schema": {}}}
-    llm = build_llm_with_openrouter_fallback(
-        "openrouter/openai/gpt-6-sol",
-        role="gap_fill_analyzer",
-        timeout=33,
-        response_format=schema,
-        extra_body={"provider": {"require_parameters": True}},
-    )
+async def test_the_stand_in_keeps_the_roles_wall_and_request_options(calls: dict[str, Any]) -> None:
+    llm = build_free_support_llm("market_ranker", structured=False, timeout=33, extra_body={"provider": {"sort": "x"}})
     assert isinstance(llm, FreeSupportLlm)
     alternate = llm._alternate_llm
     assert alternate is not None
-    assert alternate.model == FREE_TIER_STRUCTURED_SUPPORT_MODEL_FALLBACKS[0]
+    assert alternate.model == FREE_TIER_SUPPORT_MODEL_FALLBACKS[0]
     assert alternate.litellm_kwargs["timeout"] == 33
-    assert alternate.litellm_kwargs["response_format"] == schema
-    assert alternate.litellm_kwargs["extra_body"] == {"provider": {"require_parameters": True}}
+    assert alternate.litellm_kwargs["extra_body"] == {"provider": {"sort": "x"}}
 
 
 async def test_a_second_429_is_raised_not_retried_again(calls: dict[str, Any]) -> None:
@@ -141,6 +133,7 @@ async def test_a_429_with_no_listed_stand_in_raises(calls: dict[str, Any]) -> No
     role = FreeRole("support", [FREE_TIER_SUPPORT_MODEL], FREE_TIER_SUPPORT_MODEL_FALLBACKS)
     check_free_roster([role], fetch=lambda: _FILLER | {FREE_TIER_SUPPORT_MODEL.removeprefix("openrouter/")})
     llm = build_free_support_llm("market_ranker", structured=False)
+    assert isinstance(llm, FreeSupportLlm)
     assert llm.alternate_model is None
     calls["script"][FREE_TIER_SUPPORT_MODEL] = _rate_limited(FREE_TIER_SUPPORT_MODEL)
     with pytest.raises(litellm.exceptions.RateLimitError):
@@ -158,14 +151,24 @@ async def test_the_stand_in_skips_a_fallback_the_list_no_longer_carries(calls: d
     assert gone not in [model for model, *_ in calls["seen"]]
 
 
-async def test_a_structured_role_retries_on_a_structured_model(calls: dict[str, Any]) -> None:
+async def test_a_structured_role_retries_only_on_a_structured_model(
+    calls: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A stand-in without structured_outputs would 404 the same way the plain support model does."""
+    capable = "openrouter/vendor/schema-capable:free"
+    monkeypatch.setattr(fallback_openrouter, "FREE_TIER_STRUCTURED_SUPPORT_MODEL_FALLBACKS", (capable,))
     calls["script"][FREE_TIER_STRUCTURED_SUPPORT_MODEL] = _rate_limited(FREE_TIER_STRUCTURED_SUPPORT_MODEL)
     llm = build_free_support_llm("page_digest_extractor", structured=True)
-    assert await llm.invoke("p") == f"answer from {FREE_TIER_STRUCTURED_SUPPORT_MODEL_FALLBACKS[0]}"
-    assert not set(FREE_TIER_SUPPORT_MODEL_FALLBACKS) & {model for model, *_ in calls["seen"]} - set(
-        FREE_TIER_STRUCTURED_SUPPORT_MODEL_FALLBACKS
-    )
+    assert await llm.invoke("p") == f"answer from {capable}"
+    assert [model for model, *_ in calls["seen"]] == [FREE_TIER_STRUCTURED_SUPPORT_MODEL, capable]
+
+
+async def test_a_structured_429_with_no_stand_in_raises_at_once(calls: dict[str, Any]) -> None:
+    calls["script"][FREE_TIER_STRUCTURED_SUPPORT_MODEL] = _rate_limited(FREE_TIER_STRUCTURED_SUPPORT_MODEL)
+    llm = build_free_support_llm("page_digest_extractor", structured=True)
+    with pytest.raises(litellm.exceptions.RateLimitError):
+        await llm.invoke("p")
+    assert len(calls["seen"]) == 1
 
 
 def test_every_support_slug_and_stand_in_is_free() -> None:

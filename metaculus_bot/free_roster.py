@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 
 import httpx
@@ -48,7 +48,7 @@ _OPENROUTER_PREFIX = "openrouter/"
 
 # configured slug -> the served slug it runs as in this process. Filled only by check_free_roster.
 # (role, configured slug) -> the served slug it runs as in this process. Keyed by role too, because one slug
-# can serve two roles (muse-ember is a forecaster slot and the structured support model) and each role heals
+# can serve two roles (glm-5.3 is a forecaster fallback and the structured support model) and each role heals
 # from its own fallback list.
 _swaps: dict[tuple[str, str], str] = {}
 # The ids the last successful check read; None when no check read the list in this process.
@@ -153,14 +153,16 @@ def resolve_free_slug(slug: str, *, role: str) -> str:
     return _swaps.get((role, slug), slug)
 
 
-def next_listed_free(current: str, fallbacks: Sequence[str]) -> str | None:
-    """The first of ``fallbacks`` other than ``current`` that the last read list carries (any, unread).
+def next_listed_free(current: str, fallbacks: Sequence[str], *, avoid: Collection[str] = ()) -> str | None:
+    """The first of ``fallbacks`` other than ``current`` and outside ``avoid`` that the last read list carries.
 
-    The stand-in a 429 retries on (fallback_openrouter.FreeSupportLlm): a model OpenRouter delisted would
-    only turn one failure into another, so when the run-start check read the list it is consulted.
+    Any listed one when no check read the list. The stand-in a 429 retries on, and the replacement for a
+    support slug a live forecaster holds (fallback_openrouter.build_free_support_llm): a model OpenRouter
+    delisted would only turn one failure into another, so when the run-start check read the list it is
+    consulted.
     """
     for slug in fallbacks:
-        if slug != current and (_served is None or _listed_id(slug) in _served):
+        if slug != current and slug not in avoid and (_served is None or _listed_id(slug) in _served):
             return slug
     return None
 

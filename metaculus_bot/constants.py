@@ -269,6 +269,11 @@ GDELT_MAX_URL_CHARS: int = 300
 # cooldown, read at every turn, so a process that starts inside another's cooldown honours it. The Kira
 # scheduler sets it to the program's work dir for every run; unset, the gate is per process (tests, local).
 GDELT_GATE_DIR_ENV: str = "GDELT_GATE_DIR"
+# The gate's file lock is held only to read and write two numbers, so it is never waited on for long: a few
+# non-blocking attempts off the event loop inside this, then the question goes without GDELT (status=backoff)
+# rather than hang a run on a lock a stuck process holds (review of 5438c41).
+GDELT_GATE_LOCK_WAIT_S: float = 2.0
+GDELT_GATE_LOCK_RETRY_S: float = 0.05
 
 # A URL list here replaces cli.py's EXAMPLE_QUESTIONS. Receipt: docs/constants.md "TEST_QUESTIONS_OVERRIDE_ENV".
 TEST_QUESTIONS_OVERRIDE_ENV: str = "TEST_QUESTIONS_OVERRIDE"
@@ -291,6 +296,14 @@ FORECASTER_FREE_TIER_ENABLED_ENV: str = "FORECASTER_FREE_TIER_ENABLED"
 SUPPORT_MODEL_ROUTE_ENV: str = "SUPPORT_MODEL_ROUTE"
 SUPPORT_ROUTE_PAID: str = "paid"
 SUPPORT_ROUTE_FREE: str = "free"
+# The free-tier forecaster slots (llm_configs builds the roster from them). Here, not in llm_configs, because
+# the free support builder (fallback_openrouter) must keep every support and schema role off them: a helper
+# call on a forecaster's slug spends the per-model rate limit the forecasters need (review of 5438c41).
+FREE_TIER_FORECASTER_MODELS: tuple[str, ...] = (
+    "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
+    "openrouter/meta/muse-ember-1.1:free",
+    "openrouter/nvidia/nemotron-3.5-super-vl:free",
+)
 # The repo's own bake-off-winning free extractor; 262k window, 32k output. Receipt: "support_model_route".
 FREE_TIER_SUPPORT_MODEL: str = "openrouter/google/gemma-4-31b-it:free"
 # Ordered stand-ins when the public model list drops FREE_TIER_SUPPORT_MODEL (support roles and the free
@@ -305,16 +318,17 @@ FREE_TIER_SUPPORT_MODEL_FALLBACKS: tuple[str, ...] = (
 # Support roles that demand a strict JSON schema (response_format with provider.require_parameters: the
 # page digest, the parser's constrained path, the gap-fill analyzer) cannot run on FREE_TIER_SUPPORT_MODEL:
 # no gemma endpoint supports structured_outputs, so OpenRouter answers 404 "No endpoints found that can
-# handle the requested parameters" (live 2026-12-14, every PAGE_DIGEST call). They run on a free model that
-# does. Chosen by a live free call each on the real page-digest prompt, schema and 30 s wall (q47197):
-# muse-ember 13.3 s, 4 of 4 passages grounded; nemotron-3.5-super-vl and liquid/lfm-3-1.7b ran into the
-# wall; glm-5.3 answered 429. Receipt: docs/constants.md "Self-healing free roster".
-FREE_TIER_STRUCTURED_SUPPORT_MODEL: str = "openrouter/meta/muse-ember-1.1:free"
-# Only models whose listing carries structured_outputs: a stand-in without it would 404 the same way.
-FREE_TIER_STRUCTURED_SUPPORT_MODEL_FALLBACKS: tuple[str, ...] = (
-    "openrouter/nvidia/nemotron-3.5-super-vl:free",
-    "openrouter/z-ai/glm-5.3:free",
-)
+# handle the requested parameters" (live 2026-12-14, every PAGE_DIGEST call). They run on the one free
+# model that supports structured outputs and is NOT a forecaster slot (FREE_TIER_FORECASTER_MODELS: a
+# helper call on a forecaster's slug spends the rate limit the forecasters need). Of the five such models
+# on 2026-12-14, muse-ember and nemotron-3.5-super-vl are slots; glm-5.3 (and its alias glm-latest) answered
+# 429 in under a second on every probe; liquid/lfm-3-1.7b ran into the 30 s wall twice. So glm-5.3, with NO
+# stand-in: when it is limited the role fails soft at once (BM25 digest, the plain parse), as it did on
+# gemma. Receipt: docs/constants.md "support_model_route".
+FREE_TIER_STRUCTURED_SUPPORT_MODEL: str = "openrouter/z-ai/glm-5.3:free"
+# Only models whose listing carries structured_outputs and that are no forecaster slot; none qualifies today
+# (lfm-3 is too slow for any caller's wall).
+FREE_TIER_STRUCTURED_SUPPORT_MODEL_FALLBACKS: tuple[str, ...] = ()
 # OpenRouter's public model list: no key, no cost. The run-start free-roster check reads it.
 OPENROUTER_MODELS_URL: str = "https://openrouter.ai/api/v1/models"
 # httpx's per-operation timeout (connect, each read) for the list read.
@@ -762,6 +776,16 @@ SEC_EDGAR_MAX_RESPONSE_BYTES: int = 16 * 1024 * 1024
 
 # Caps one stuck forecaster at a loud drop. Receipt: docs/constants.md "FORECASTER_SOFT_DEADLINE".
 FORECASTER_SOFT_DEADLINE: int = 600
+# The LLM salvage parse (structured_parse.parse_structured) runs inside the forecaster's own deadline, the
+# earlier of FORECASTER_SOFT_DEADLINE and the question's close-aware wall. Its constrained call is capped so
+# the plain parse after it still fits: it gets at most STRUCTURED_PARSE_CONSTRAINED_TIMEOUT_S, never more than
+# the time left minus STRUCTURED_PARSE_FALLBACK_RESERVE_S, and is skipped below
+# STRUCTURED_PARSE_MIN_CONSTRAINED_S, so a near-close question goes straight to the plain parse instead of
+# losing the forecaster to the deadline (review of 5438c41: on the free route the constrained call became a
+# real model call where it used to 404 at once). Receipt: docs/value_extraction.md "The LLM salvage rung".
+STRUCTURED_PARSE_CONSTRAINED_TIMEOUT_S: float = 90.0
+STRUCTURED_PARSE_FALLBACK_RESERVE_S: float = 60.0
+STRUCTURED_PARSE_MIN_CONSTRAINED_S: float = 15.0
 
 # 1 since 2026-07-20; drops stay CI-visible. Receipt: docs/constants.md "MIN_FORECASTERS_TO_PUBLISH".
 MIN_FORECASTERS_TO_PUBLISH: int = 1

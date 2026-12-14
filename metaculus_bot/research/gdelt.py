@@ -42,6 +42,8 @@ from metaculus_bot.constants import (
     GDELT_DEFAULT_TIMESPAN_DAYS,
     GDELT_DOC_API_URL,
     GDELT_GATE_DIR_ENV,
+    GDELT_GATE_LOCK_RETRY_S,
+    GDELT_GATE_LOCK_WAIT_S,
     GDELT_MAX_RECORDS,
     GDELT_MAX_REQUESTS_PER_QUESTION,
     GDELT_MAX_TIMESPAN_DAYS,
@@ -319,18 +321,31 @@ class _Gate:
         """Wait for this caller's request slot; False (no wait at all) when it lies beyond ``max_wait``."""
         started = time.monotonic()
         async with self._get_lock():
-            slot = await asyncio.to_thread(self._reserve, max_wait - (time.monotonic() - started))
-            if slot is None:
+            try:
+                slot = await asyncio.to_thread(self._reserve, max_wait - (time.monotonic() - started))
+                if slot is None:
+                    return False
+                wait = slot - time.time()
+                if wait > 0:
+                    await _sleep(wait)
+                # Another process may have met a 429 while this one slept: its cooldown wins over the reservation.
+                return not await asyncio.to_thread(self._cooling_down)
+            except _GateBusyError:
+                logger.warning(
+                    "GDELT gate lock busy past %.1f s; this question goes without GDELT", GDELT_GATE_LOCK_WAIT_S
+                )
                 return False
-            wait = slot - time.time()
-            if wait > 0:
-                await asyncio.sleep(wait)
-            # Another process may have met a 429 while this one slept: its cooldown wins over the reservation.
-            return not await asyncio.to_thread(self._cooling_down)
 
-    def rate_limited(self) -> None:
+    async def rate_limited(self) -> None:
+        """Start the cooldown here at once and, off the event loop, for every process on the gate dir."""
         until = time.time() + GDELT_RATE_LIMIT_COOLDOWN_S
         self._cooldown_until = max(self._cooldown_until, until)
+        try:
+            await asyncio.to_thread(self._share_cooldown, until)
+        except _GateBusyError:
+            logger.warning("GDELT gate lock busy; the 429 cooldown holds this process only")
+
+    def _share_cooldown(self, until: float) -> None:
         with self._shared() as shared:
             shared["cooldown_until"] = max(shared.get("cooldown_until", 0.0), until)
 
@@ -372,7 +387,9 @@ class _Gate:
             return
         stamp = Path(directory) / _GATE_STAMP_NAME
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            _lock_within(fd, GDELT_GATE_LOCK_WAIT_S)
+            # Fresh mtimes, so the scheduler's work-dir pruning never takes a gate file in use (it also skips them).
+            os.utime(fd)
             state = _read_stamps(stamp)
             before = dict(state)
             yield state
@@ -389,6 +406,31 @@ class _Gate:
                 self._warned = True
                 logger.warning("GDELT gate dir unusable (%s); spacing this process alone", type(exc).__name__)
             return None
+
+
+class _GateBusyError(Exception):
+    """The gate's file lock stayed taken past GDELT_GATE_LOCK_WAIT_S."""
+
+
+# The gate's sleep, a seam so a test can act while a turn waits without racing a real clock.
+_sleep = asyncio.sleep
+
+
+def _lock_within(fd: int, wait_s: float) -> None:
+    """Take the exclusive lock with non-blocking attempts for at most ``wait_s``; raise ``_GateBusyError`` past it.
+
+    Runs off the event loop (every caller is behind ``asyncio.to_thread``), and never blocks without bound:
+    the holder only reads and writes two numbers, so a lock held for seconds means a stuck process.
+    """
+    deadline = time.monotonic() + wait_s
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise _GateBusyError from None
+            time.sleep(GDELT_GATE_LOCK_RETRY_S)
 
 
 def _read_stamps(path: Path) -> dict[str, float]:
@@ -495,7 +537,7 @@ async def _search(queries: list[str], days: int, outcome: _Outcome) -> None:
         try:
             headlines = await asyncio.wait_for(_request(query, days), timeout=max(0.1, deadline - time.monotonic()))
         except _RateLimited:
-            _GATE.rate_limited()
+            await _GATE.rate_limited()
             outcome.status, outcome.detail = "rate_limited", "429"
             return
         except TimeoutError:

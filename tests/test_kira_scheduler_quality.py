@@ -175,6 +175,23 @@ class TestResearchDown:
     def test_a_majority_with_a_few_stand_ins_is_up(self, tmp_path: Path) -> None:
         assert _status(_walk(tmp_path, [_run(ok=6, gdelt=5)]))["health"] == "green"
 
+    def test_gdelt_as_the_primary_is_never_up(self, tmp_path: Path) -> None:
+        """No AskNews keys on the free tier: the ladder picks GDELT as the primary, and its ok is still headlines."""
+        lines = [f"RESEARCH_PRIMARY: question={q} provider=gdelt status=ok" for q in range(1, 11)]
+        sched = _walk(tmp_path, [lines])
+        status = _status(sched)
+        assert status["health"] == "amber"
+        assert "research thin: asknews absent, gdelt 10/10" in status["summary"]
+
+    def test_gdelt_as_the_primary_finding_nothing_is_down(self, tmp_path: Path) -> None:
+        lines = [f"RESEARCH_PRIMARY: question={q} provider=gdelt status=empty" for q in range(1, 4)]
+        assert "research down (gdelt empty all run)" in _status(_walk(tmp_path, [lines]))["summary"]
+
+    def test_gdelt_primary_partly_answering_counts_only_its_answers(self, tmp_path: Path) -> None:
+        lines = [f"RESEARCH_PRIMARY: question={q} provider=gdelt status=ok" for q in range(1, 4)]
+        lines += [f"RESEARCH_PRIMARY: question={q} provider=gdelt status=empty" for q in range(4, 6)]
+        assert "research thin: asknews absent, gdelt 3/5" in _status(_walk(tmp_path, [lines]))["summary"]
+
     def test_research_returning_clears_a_thin_verdict(self, tmp_path: Path) -> None:
         sched = _walk(tmp_path, [_run(gdelt=3), _run(ok=3)])
         assert _status(sched)["health"] == "green"

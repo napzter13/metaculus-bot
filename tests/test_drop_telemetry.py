@@ -21,6 +21,8 @@ import pytest
 from forecasting_tools import GeneralLlm, ReasonedPrediction
 
 from main import TemplateForecaster
+from metaculus_bot import structured_parse
+from metaculus_bot.constants import FORECASTER_SOFT_DEADLINE
 from metaculus_bot.drop_telemetry import (
     DROP_CAUSE_ERROR_OTHER,
     DROP_CAUSE_TIMEOUT_SOFT_DEADLINE,
@@ -239,3 +241,32 @@ async def test_end_of_run_emits_recorded_drops(caplog):
     marker = next(line for line in caplog.messages if line.startswith("FORECASTER_DROPS:"))
     assert "total=1" in marker
     assert json.loads(marker.split("detail=", 1)[1]) == {"prov/model-a": {"zero_output": 1}}
+
+
+class TestTheSalvageParseSeesTheForecastersDeadline:
+    """Review of 5438c41: the salvage parse caps itself by the earlier of the question's wall and the soft deadline."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("wall", "ceiling"),
+        [(200, 200), (5000, FORECASTER_SOFT_DEADLINE)],
+        ids=["question-wall-first", "soft-deadline-first"],
+    )
+    async def test_each_forecaster_task_carries_the_question_wall(
+        self, mock_binary_question, monkeypatch: pytest.MonkeyPatch, wall: int, ceiling: int
+    ):
+        monkeypatch.setattr("metaculus_bot.forecaster.PER_QUESTION_WALL_CLOCK_DEADLINE", wall)
+        bot = _bot_with_distinct_forecasters(["prov/model-a", "prov/model-b"], min_forecasters_to_publish=1)
+        seen: list[float | None] = []
+
+        async def make_prediction(question, research, llm, chart_b64=None):
+            seen.append(structured_parse._PARSE_DEADLINE.get())
+            return ReasonedPrediction(prediction_value=0.5, reasoning="ok")
+
+        bot._make_prediction = cast(Any, make_prediction)
+        await bot._research_and_make_predictions(mock_binary_question)
+        assert len(seen) == 2
+        for deadline in seen:
+            assert deadline is not None
+            left = deadline - asyncio.get_running_loop().time()
+            assert ceiling - 60 < left <= ceiling, "the earlier of the question's wall and the soft deadline"

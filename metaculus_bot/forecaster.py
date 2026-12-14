@@ -84,6 +84,7 @@ from metaculus_bot.research.providers import (
 )
 from metaculus_bot.research.timeseries_anchor import _session_charts
 from metaculus_bot.stacking_route import route_after_forecasts
+from metaculus_bot.structured_parse import parse_deadline
 from metaculus_bot.time_budget import (
     QuestionTimeBudget,
     build_question_time_budget,
@@ -683,16 +684,22 @@ class TemplateForecaster(CompactLoggingForecastBot):
             list[Coroutine[Any, Any, ReasonedPrediction[Any]]],
             [
                 self._forecaster_with_soft_deadline(
-                    question, research, llm_instance, qid=qid_for_log, chart_b64=chart_b64
+                    question,
+                    research,
+                    llm_instance,
+                    qid=qid_for_log,
+                    chart_b64=chart_b64,
                 )
                 for llm_instance in self._forecaster_llms
             ],
         )
-        (
-            valid_predictions,
-            errors,
-            exception_group,
-        ) = await self._gather_predictions_with_wall_clock(tasks, qid_for_log, time_budget)
+        # The forecaster tasks are created inside, so each copies this deadline (structured_parse.parse_deadline).
+        with parse_deadline(time_budget.started_at + time_budget.total_s):
+            (
+                valid_predictions,
+                errors,
+                exception_group,
+            ) = await self._gather_predictions_with_wall_clock(tasks, qid_for_log, time_budget)
         if errors:
             logger.warning(f"Encountered errors while predicting: {errors}")
 
@@ -836,13 +843,18 @@ class TemplateForecaster(CompactLoggingForecastBot):
 
         ``chart_b64`` is the optional time-series-anchor chart image forwarded to
         the base runners; None (the default) when the chart flag is off.
+
+        The earlier of the soft deadline and the question's wall (set around the fan-out by
+        ``_research_and_make_predictions``) is handed to the LLM salvage parse
+        (``structured_parse.parse_deadline``), which caps its constrained call so its plain parse still fits.
         """
         start = time.monotonic()
         try:
-            return await asyncio.wait_for(
-                self._make_prediction(question, research, llm, chart_b64),
-                timeout=FORECASTER_SOFT_DEADLINE,
-            )
+            with parse_deadline(start + FORECASTER_SOFT_DEADLINE):  # narrows an outer one; wait_for's task copies it
+                return await asyncio.wait_for(
+                    self._make_prediction(question, research, llm, chart_b64),
+                    timeout=FORECASTER_SOFT_DEADLINE,
+                )
         except TimeoutError:
             elapsed = time.monotonic() - start
             self._record_forecaster_drop(model=llm.model, qid=qid, cause=DROP_CAUSE_TIMEOUT_SOFT_DEADLINE)

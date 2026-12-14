@@ -227,7 +227,7 @@ fallback list that IS listed and not already running: `_FREE_TIER_FORECASTER_FAL
 `llm_configs.py` for the forecasters, `FREE_TIER_SUPPORT_MODEL_FALLBACKS` here for the free parser and
 every plain free support role (one slug today, checked once as `support`), and
 `FREE_TIER_STRUCTURED_SUPPORT_MODEL_FALLBACKS` for the strict-schema roles (`structured_support`, see
-"support_model_route"). A swap is kept per role: muse-ember is both a forecaster slot and the structured
+"support_model_route"). A swap is kept per role: glm-5.3 is both a forecaster fallback and the structured
 support model, and each role heals from its own list. Each swap logs the alertable
 `FREE_ROSTER_SWAP` marker, which keeps the Kira status AMBER until the roster in code is fixed; with no
 listed fallback left the slot stays as configured and the marker says `replacement=none`. The run's
@@ -257,16 +257,27 @@ drops only the effort knobs. The substitute is a plain `GeneralLlm` subclass (`F
 personal key, because a Google-served `:free` slug on the donated key answers 404. It was added
 2026-09-28 for the napzter13 fork.
 
+No support or schema role ever runs on a slug a live free forecaster runs on (`FREE_TIER_FORECASTER_MODELS`
+after the run-start swaps): a helper call there spends the per-model upstream rate limit the forecasters
+need (review of 5438c41). `fallback_openrouter.build_free_support_llm` enforces it at build time: a kind
+whose slug a forecaster holds takes the next listed fallback that no forecaster holds, its 429 stand-in
+is chosen the same way, and with nothing left the role gets an `UnavailableFreeSupportLlm` that fails at
+once (`FREE_SUPPORT_SKIPPED`, a `NoFreeSupportModelError`, a `NotFoundError` like the old 404) into the
+role's existing fail-soft path, with no request made. `tests/test_free_roster.py::TestSupportNeverOnAForecasterSlot`
+pins the configured lists disjoint and every built role clear of the live slots after swaps.
+
 A role that sends a `response_format` (the page digest, the parser's constrained path, the gap-fill
 analyzer, each with `provider.require_parameters`) runs on `FREE_TIER_STRUCTURED_SUPPORT_MODEL`
-(`meta/muse-ember-1.1:free`) instead. No gemma endpoint supports structured outputs, so OpenRouter
-answered every page-digest call 404 "No endpoints found that can handle the requested parameters" and
-the digest fell back to BM25 (live 2026-12-14 11:38 and 12:08). The model was picked by one free call
-each, from inside kira-earn with the bot's key, on the real page-digest prompt, schema and 30 s wall
-(question 47197's research text): muse-ember answered in 13.3 s with 4 of 4 passages grounded,
-`nemotron-3.5-super-vl:free` and `liquid/lfm-3-1.7b:free` ran into the wall, `glm-5.3:free` answered 429,
-and gemma reproduced the 404 in 0.3 s. Its fallbacks are only models whose listing carries
-`structured_outputs`, so a stand-in can never 404 the same way. Both kinds are covered by the
+instead. No gemma endpoint supports structured outputs, so OpenRouter answered every page-digest call
+404 "No endpoints found that can handle the requested parameters" and the digest fell back to BM25 (live
+2026-12-14 11:38 and 12:08). Five free models list `structured_outputs` (2026-12-14); two are forecaster
+slots (muse-ember, nemotron-3.5-super-vl). Of the other three, probed with one free call each from inside
+kira-earn on the real page-digest prompt, schema and 30 s wall (question 47197's research text),
+`glm-5.3:free` and its alias `~z-ai/glm-latest:free` answered 429 in under a second (three probes) and
+`liquid/lfm-3-1.7b:free` ran into the 30 s wall twice. So the structured model is `z-ai/glm-5.3:free`,
+with no stand-in: when it is rate-limited the role fails soft in under a second, which is what it did on
+gemma, and when it answers the digest gets real passages. muse-ember answered the same probe in 13.3 s
+with 4 of 4 grounded, and would be the choice if it were not a forecaster. Both kinds are covered by the
 run-start roster check (`support` and `structured_support`).
 
 On a 429 ("temporarily rate-limited upstream", which gemma answered on most support calls on

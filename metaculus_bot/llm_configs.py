@@ -9,6 +9,7 @@ from typing import Any
 from forecasting_tools import GeneralLlm
 
 from metaculus_bot.constants import (
+    FREE_TIER_FORECASTER_MODELS,
     FREE_TIER_STRUCTURED_SUPPORT_MODEL,
     FREE_TIER_STRUCTURED_SUPPORT_MODEL_FALLBACKS,
     FREE_TIER_SUPPORT_MODEL,
@@ -204,11 +205,7 @@ _PAID_FORECASTER_SLOTS: list[tuple[str, dict[str, Any]]] = [
 # NVIDIA. No effort kwarg on any of them, because none of these efforts has been measured here. A slug
 # OpenRouter delists is swapped at run start for the next listed one in _FREE_TIER_FORECASTER_FALLBACKS
 # (free_roster). Turn the flag off the day credits land.
-_FREE_TIER_FORECASTER_SLOTS: list[tuple[str, dict[str, Any]]] = [
-    ("openrouter/nvidia/nemotron-3-ultra-550b-a55b:free", {}),
-    ("openrouter/meta/muse-ember-1.1:free", {}),
-    ("openrouter/nvidia/nemotron-3.5-super-vl:free", {}),
-]
+_FREE_TIER_FORECASTER_SLOTS: list[tuple[str, dict[str, Any]]] = [(model, {}) for model in FREE_TIER_FORECASTER_MODELS]
 # Ordered stand-ins for a slot the public model list no longer carries (free_roster.check_free_roster),
 # in order of the same 2026-12-14 probe: nemotron-3.5-lightning forecast cleanly (97 s, rung=block,
 # 65,536-token cap); glm-5.3 answered 429 upstream twice, so it is last. recursive/flint-v1.1 is NOT here:

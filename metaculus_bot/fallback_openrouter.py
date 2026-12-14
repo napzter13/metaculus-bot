@@ -10,6 +10,7 @@ from forecasting_tools import GeneralLlm
 from metaculus_bot.constants import (
     CREDIT_ALERT_RESUME_DATE,
     FREE_ROUTABLE_SUPPORT_ROLES,
+    FREE_TIER_FORECASTER_MODELS,
     FREE_TIER_STRUCTURED_SUPPORT_MODEL,
     FREE_TIER_STRUCTURED_SUPPORT_MODEL_FALLBACKS,
     FREE_TIER_SUPPORT_MODEL,
@@ -19,6 +20,7 @@ from metaculus_bot.constants import (
     SUPPORT_ROUTE_FREE,
     credit_alerts_active,
     donated_openrouter_key_enabled,
+    forecaster_free_tier_enabled,
     gemini_use_donated_openrouter_key,
     support_model_route,
 )
@@ -527,13 +529,50 @@ class FreeSupportLlm(GeneralLlm):
             return await self._alternate_llm.invoke(prompt, system_prompt)
 
 
-def build_free_support_llm(role: str, *, structured: bool, **kwargs: Any) -> FreeSupportLlm:
+class NoFreeSupportModelError(litellm.exceptions.NotFoundError):
+    """No free model of the role's kind is left outside the live forecaster slots: the call is not made.
+
+    A ``NotFoundError`` (an ``openai.APIError``), the shape the free route's 404 always had, so every caller's
+    existing fail-soft path takes it unchanged: the page digest serves BM25, the constrained parse falls
+    back to the plain one, the gap-fill analyzer and the market stages soft-fail.
+    """
+
+
+class UnavailableFreeSupportLlm(GeneralLlm):
+    """Stands in for a support role with no free model to run on: every invoke fails at once, no request."""
+
+    def __init__(self, *, model: str, role: str, **kwargs: Any) -> None:
+        super().__init__(model=model, metadata=llm_call_metadata(role, plain_llm_key_alias(model)), **kwargs)
+        self._role = role
+
+    async def invoke(self, prompt: Any, system_prompt: str | None = None) -> str:  # type: ignore[override]  # the signature it overrides
+        logger.warning("FREE_SUPPORT_SKIPPED: role=%s configured=%s reason=forecaster_slot", self._role, self.model)
+        raise NoFreeSupportModelError(
+            message=f"no free {self._role} model outside the live forecaster slots",
+            model=self.model,
+            llm_provider="openrouter",
+        )
+
+
+def live_free_forecaster_slugs() -> frozenset[str]:
+    """The slugs the free forecasters run on in this process, swaps applied; empty when they are not free."""
+    if not forecaster_free_tier_enabled():
+        return frozenset()
+    return frozenset(resolve_free_slug(model, role="forecaster") for model in FREE_TIER_FORECASTER_MODELS)
+
+
+def build_free_support_llm(role: str, *, structured: bool, **kwargs: Any) -> GeneralLlm:
     """The free model for a support role, with its 429 stand-in: the structured kind or the plain kind.
 
     ``structured`` is a role that demands a strict JSON schema; it runs on
     ``FREE_TIER_STRUCTURED_SUPPORT_MODEL`` because no endpoint of the plain support model supports
     structured outputs (OpenRouter answers 404 "No endpoints found that can handle the requested
     parameters"). Both kinds resolve a run-start swap first (free_roster).
+
+    Neither the model nor its stand-in is ever a slug a live free forecaster runs on (after swaps): a helper
+    call there spends the per-model rate limit the forecasters need (review of 5438c41). When the kind's
+    slug is one, the next listed fallback that is not takes its place; with none left the role gets an
+    ``UnavailableFreeSupportLlm`` and fails soft at once, as it did before this route had a model for it.
     """
     if structured:
         configured, fallbacks, roster_role = (
@@ -547,8 +586,13 @@ def build_free_support_llm(role: str, *, structured: bool, **kwargs: Any) -> Fre
             FREE_TIER_SUPPORT_MODEL_FALLBACKS,
             FREE_SUPPORT_ROSTER_ROLE,
         )
-    model = resolve_free_slug(configured, role=roster_role)
-    return FreeSupportLlm(model=model, role=role, alternate=next_listed_free(model, fallbacks), **kwargs)
+    taken = live_free_forecaster_slugs()
+    model: str | None = resolve_free_slug(configured, role=roster_role)
+    if model in taken:
+        model = next_listed_free(model, fallbacks, avoid=taken)
+    if model is None:
+        return UnavailableFreeSupportLlm(model=configured, role=role, **kwargs)
+    return FreeSupportLlm(model=model, role=role, alternate=next_listed_free(model, fallbacks, avoid=taken), **kwargs)
 
 
 def _build_free_support_llm(role: str, **kwargs: Any) -> GeneralLlm:

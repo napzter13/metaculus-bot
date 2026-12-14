@@ -64,6 +64,9 @@ HEALTHY_SURVIVAL = (2, 3)  # survived/configured at or above this fraction is a 
 # (``fallback``: GDELT headlines on the free tier, a paid search rung on a funded run) is degraded, never up:
 # one GDELT answer in twenty must not turn the status green while AskNews is down (review of 3ed036d).
 RESEARCH_UP_STATUSES = frozenset({"ok", "inactive"})
+# Providers that are a stand-in even when the ladder picks them as the primary: the free tier without AskNews
+# keys runs GDELT headlines as its primary, and headlines alone are not research up.
+STAND_IN_PROVIDERS = frozenset({"gdelt"})
 # Summary order: what can newly go wrong first, so a fresh reason is never hidden behind a standing one
 # (research_down stays on for as long as the AskNews wallet is empty).
 _REASON_ORDER = ("survival", "roster", "research")
@@ -74,20 +77,36 @@ CommandFor = Callable[[Workflow], list[str]]
 def research_note(primary: Sequence[tuple[str, str, str | None]]) -> str | None:
     """The amber reason one run's ``RESEARCH_PRIMARY`` lines earn, or None when its research is up.
 
-    Up: the primary answered (or is off by design) on a strict majority of the run's questions. Otherwise
+    Up: a real primary answered (or is off by design) on a strict majority of the run's questions. Otherwise
     ``research down (asknews errored all run)`` when nothing stood in, or ``research thin: asknews down,
-    gdelt 3/20`` naming every stand-in and, when the primary answered some, its own share.
+    gdelt 3/20`` naming every stand-in and, when the primary answered some, its own share. A stand-in chosen
+    as the primary (GDELT on the free tier without AskNews keys) is a stand-in still: its ``ok`` is counted as
+    its share and never as up (review of 5438c41), and the reason says the primary is absent.
     """
     total = len(primary)
-    up = sum(1 for _, status, _ in primary if status in RESEARCH_UP_STATUSES)
+    up = 0
+    stand_ins: Counter[str] = Counter()
+    for provider, status, fallback in primary:
+        if provider in STAND_IN_PROVIDERS:
+            stand_ins[provider] += status == "ok"
+        elif status in RESEARCH_UP_STATUSES:
+            up += 1
+        elif status == "fallback":
+            stand_ins[fallback or "unknown"] += 1
     if 2 * up > total:
         return None
+    stand_ins = +stand_ins  # drop the zero counts
     provider = primary[-1][0]
-    stand_ins = Counter(fallback or "unknown" for _, status, fallback in primary if status == "fallback")
     if not up and not stand_ins:
         statuses = "/".join(sorted({status for _, status, _ in primary}))
         return f"research down ({provider} {statuses} all run)"
-    own = f"{provider} ok {up}/{total}" if up else f"{provider} down"
+    real = [name for name, _, _ in primary if name not in STAND_IN_PROVIDERS]
+    if not real:
+        own = "asknews absent"
+    elif up:
+        own = f"{real[-1]} ok {up}/{total}"
+    else:
+        own = f"{real[-1]} down"
     shares = ", ".join(f"{name} {count}/{total}" for name, count in sorted(stand_ins.items()))
     return f"research thin: {own}" + (f", {shares}" if shares else "")
 

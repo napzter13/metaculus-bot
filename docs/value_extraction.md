@@ -100,6 +100,17 @@ Rationale that used to live in comments inside `metaculus_bot/structured_parse.p
 
 **`parse_structured`.** The primary path sends a deliberately thinner prompt than `structure_output` does: constrained decoding enforces the schema at the model, so the prompt needs only the rationale text plus any caller instructions, with no schema description or worked example to carry. The `except` around the primary path is a boundary, not a bug: constrained decoding is an optimization over the framework fallback, so any failure at all (schema validation, a refusal, truncation, a provider error) must degrade to `structure_output` rather than fail the forecast, which is why the catch-all there is intentional and carries the harness-scan exemption.
 
+**The deadline cap.** The salvage runs inside the forecaster's own deadline: the earlier of
+`FORECASTER_SOFT_DEADLINE` and the question's close-aware wall. `_research_and_make_predictions` sets the
+question's wall around the fan-out and `_forecaster_with_soft_deadline` narrows it to its soft deadline
+(`structured_parse.parse_deadline`, a context variable each forecaster task copies). The constrained call
+then gets at most `STRUCTURED_PARSE_CONSTRAINED_TIMEOUT_S` (90 s), never more than the time left minus
+`STRUCTURED_PARSE_FALLBACK_RESERVE_S` (60 s) for the `structure_output` fallback, under an `asyncio.wait_for`
+as well as the request timeout, and is skipped below `STRUCTURED_PARSE_MIN_CONSTRAINED_S` (15 s). A
+near-close question therefore goes straight to the plain parse instead of losing the forecaster to the
+deadline. It matters since the free route gave the constrained call a real model (2026-12-14), where before
+it 404'd at once (review of 5438c41). Outside a forecaster (the stacker, tests) the call keeps its 90 s.
+
 ## What the ladder does NOT decide
 
 Discrete-integer snapping is decided separately by the C3 block-read in `forecaster_runners.run_numeric_forecast`: it reads `NumericStructured.outcome_type` directly before falling back to a parser LLM call for `OutcomeTypeResult`, and the ladder does not touch that path.

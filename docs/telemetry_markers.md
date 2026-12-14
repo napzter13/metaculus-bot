@@ -79,6 +79,7 @@ incidents behind the design.
 | `FREE_ROSTER_SWAP` | `free_roster.py:check_free_roster` | Run-start WARNING: a configured `:free` slug is missing from OpenRouter's public model list and runs as a listed stand-in (or `none`). Alertable: the Kira scheduler shows AMBER. |
 | `FREE_ROSTER_CHECK` | `free_roster.py:check_free_roster` | Run-start: whether the free-roster check read the model list (`ok`) or kept the configured roster (`unavailable`, `implausible`). |
 | `FREE_SUPPORT_RETRY` | `fallback_openrouter.py:FreeSupportLlm.invoke` | A free support model answered 429; the call was retried once on the next listed free model of its kind. |
+| `FREE_SUPPORT_SKIPPED` | `fallback_openrouter.py:UnavailableFreeSupportLlm.invoke` | A free support or schema role had no free model outside the live forecaster slots; it failed soft at once, no request. |
 | `RESEARCH_PRIMARY` | `research/orchestrator.py:_log_primary_outcome` | Per question: the primary research provider's status (and `fallback=<vendor>` when one answered in its place). A run whose `ok` or `inactive` lines are not a strict majority is "research down" or "research thin" (AMBER on Kira). |
 | `RESEARCH_PROVIDER` | `research/gdelt.py:gdelt_headlines` | Per question GDELT ran for: its outcome, article and request counts, timespan and latency. Never blocks a forecast. |
 | `RESEARCH_FALLBACK_SKIPPED` | `research/orchestrator.py:_attempt_research_fallback` | Per question: AskNews failed, GDELT found nothing, and the paid fallback was skipped because the free tier (zero-credit posture) is on. |
@@ -1206,6 +1207,14 @@ rate-limited upstream is routine, and a stand-in that also fails shows up as the
 line. Added 2026-12-14, when `gemma-4-31b-it:free` answered 429 on most market-query-author, ranker and
 financial-classifier calls.
 
+### FREE_SUPPORT_SKIPPED
+
+`FREE_SUPPORT_SKIPPED: role=<role> configured=<slug> reason=forecaster_slot`, a WARNING from
+`fallback_openrouter.UnavailableFreeSupportLlm.invoke` on every call of a free support or schema role
+whose kind has no free model left outside the live forecaster slots (docs/constants.md
+"support_model_route"). No request is made; the role fails soft at once (page digest to BM25, the
+constrained parse to the plain one). Expected only after a forecaster swap onto the structured model.
+
 ### RESEARCH_PRIMARY
 
 Per question, the primary research provider's `ProviderResult.status` (`ok`, `fallback`, `empty`,
@@ -1215,7 +1224,9 @@ place (`fallback=gdelt` on the free tier). Not emitted when no primary was selec
 cached-research hit. The Kira scheduler calls a run's research up only when `ok` or `inactive` lines are a
 strict majority; otherwise it reports AMBER, "research down" when nothing stood in and "research thin:
 asknews down, gdelt 3/20" naming each `fallback=<vendor>` and its share when something did
-(docs/KIRA-SETUP.md "Run quality"). A stand-in, free or paid, is degraded research, never up.
+(docs/KIRA-SETUP.md "Run quality"). A stand-in, free or paid, is degraded research, never up; so is GDELT
+when the ladder picks it as the primary (`provider=gdelt status=ok`, the free tier without AskNews keys),
+which reads "research thin: asknews absent, gdelt 10/10".
 
 ### RESEARCH_PROVIDER
 
@@ -1223,7 +1234,8 @@ One INFO line per question the GDELT rung ran for (docs/research.md "GDELT headl
 `RESEARCH_PROVIDER: provider=gdelt question=<id> status=<s> articles=<n> requests=<n> days=<n>
 latency_ms=<n> detail=<d>`. `status` is `ok` (headlines returned), `empty` (GDELT found nothing),
 `no_terms` (the title held nothing to search; no request), `backoff` (the gate is inside a 429 cooldown,
-its own or another process's on the same gate dir, or the turn at the gate was too far off; no request), `rate_limited` (GDELT answered 429; the
+its own or another process's on the same gate dir, the turn at the gate was too far off, or the gate's
+file lock stayed busy past `GDELT_GATE_LOCK_WAIT_S`; no request), `rate_limited` (GDELT answered 429; the
 cooldown starts), `timeout` (the wall ran out) or `error` (`detail` names the exception class, or
 `refused_query` for a plain-text refusal). `requests` is 0 to 2. The rung never raises: every status but
 `ok` returns no text, and the caller goes on without it.

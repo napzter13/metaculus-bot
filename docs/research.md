@@ -302,7 +302,12 @@ the gate keeps a lock file and a stamp file there (the next allowed request and 
 epochs). A turn reserves its slot under the lock and sleeps outside it, then rereads the cooldown, so a 429
 another process met meanwhile is honoured, and a process that starts inside another's cooldown honours it
 from its first turn. A stamp further ahead than any real one could be (a corrupt file, a clock stepped back)
-is clamped, so it can delay GDELT by about two minutes at most, never lock it out. Without the variable
+is clamped, so it can delay GDELT by about two minutes at most, never lock it out. The lock is only ever
+tried off the event loop, with non-blocking attempts for at most `GDELT_GATE_LOCK_WAIT_S` (2 s): a holder
+only reads and writes two numbers, so a lock busy for longer means a stuck process, and the question goes
+without GDELT (`status=backoff`) instead of hanging the run; a 429 met while the lock is busy still holds
+this process. Every use refreshes the lock file's mtime, and the scheduler's work-dir pruning skips
+`gdelt_gate*` files whatever their age (a lock file deleted under a holder would split the lock). Without the variable
 (tests, a local run) or with an unusable dir the gate spaces its own process alone. A question waits at most
 `GDELT_QUEUE_WAIT_S` (45 s) for its turn (six questions fail over from AskNews at about the same moment),
 then has `GDELT_WALL_S` (20 s) for its one or two requests; the second is not sent with under

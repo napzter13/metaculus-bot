@@ -10,18 +10,58 @@ fall back to forecasting_tools.structure_output (today's exact behavior).
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
+import time
+from collections.abc import Iterator
+from contextvars import ContextVar
 from typing import get_args, get_origin
 
 from forecasting_tools import GeneralLlm, structure_output
 from forecasting_tools.data_models.numeric_report import DatePercentile, Percentile
 from pydantic import BaseModel, field_validator
 
+from metaculus_bot.constants import (
+    STRUCTURED_PARSE_CONSTRAINED_TIMEOUT_S,
+    STRUCTURED_PARSE_FALLBACK_RESERVE_S,
+    STRUCTURED_PARSE_MIN_CONSTRAINED_S,
+)
 from metaculus_bot.fallback_openrouter import build_llm_with_openrouter_fallback
 from metaculus_bot.numeric.date_axis import parse_forecast_date
 from metaculus_bot.simple_types import OptionProbability
 
 logger = logging.getLogger(__name__)
+
+# The monotonic time this forecaster must be done by (forecaster._forecaster_with_soft_deadline sets it for the
+# task it runs); None outside a forecaster (stacker, tests), where the constrained call keeps its full cap.
+_PARSE_DEADLINE: ContextVar[float | None] = ContextVar("structured_parse_deadline", default=None)
+
+
+@contextlib.contextmanager
+def parse_deadline(deadline: float) -> Iterator[None]:
+    """Every ``parse_structured`` in this context (and the tasks it creates) fits inside ``deadline``.
+
+    Nested, the earlier deadline wins: the forecaster's soft deadline narrows the question's wall.
+    """
+    outer = _PARSE_DEADLINE.get()
+    token = _PARSE_DEADLINE.set(deadline if outer is None else min(outer, deadline))
+    try:
+        yield
+    finally:
+        _PARSE_DEADLINE.reset(token)
+
+
+def _constrained_budget() -> float | None:
+    """Seconds for the constrained call, or None to skip it: the plain parse needs the time left."""
+    deadline = _PARSE_DEADLINE.get()
+    if deadline is None:
+        return STRUCTURED_PARSE_CONSTRAINED_TIMEOUT_S
+    room = deadline - time.monotonic() - STRUCTURED_PARSE_FALLBACK_RESERVE_S
+    if room < STRUCTURED_PARSE_MIN_CONSTRAINED_S:
+        return None
+    return min(STRUCTURED_PARSE_CONSTRAINED_TIMEOUT_S, room)
+
 
 # ---------------------------------------------------------------------------
 # Wrapper models for list types (response_format requires a single BaseModel)
@@ -104,17 +144,22 @@ def _get_wrapper_type(output_type: type) -> tuple[type[BaseModel], str] | None:
     return _LIST_WRAPPERS.get(item_type)
 
 
-def _build_constrained_llm(response_format_model: type[BaseModel], parser_model: str) -> GeneralLlm:
+def _build_constrained_llm(
+    response_format_model: type[BaseModel],
+    parser_model: str,
+    *,
+    timeout: float = STRUCTURED_PARSE_CONSTRAINED_TIMEOUT_S,
+) -> GeneralLlm:
     """Build a parser LLM with strict json_schema response_format.
 
     Uses the same donated-key fallback chain as the production PARSER_LLM.
     The extra_body provider.require_parameters=true ensures OpenRouter rejects
     the request rather than silently dropping the schema.
 
-    ``allowed_tries=1`` + ``timeout=90`` bounds the constrained primary so the
-    ``structure_output`` fallback always has budget within the 600s forecaster
-    soft deadline; without that cap a stuck primary can consume the entire
-    deadline and cancel the coroutine before the fallback runs (F1).
+    ``allowed_tries=1`` + ``timeout`` (at most ``STRUCTURED_PARSE_CONSTRAINED_TIMEOUT_S``, less when the
+    forecaster's deadline is near: ``_constrained_budget``) bounds the constrained primary so the
+    ``structure_output`` fallback always has budget within the forecaster's deadline; without that cap a
+    stuck primary can consume the entire deadline and cancel the coroutine before the fallback runs (F1).
     """
     return build_llm_with_openrouter_fallback(
         parser_model,
@@ -124,7 +169,7 @@ def _build_constrained_llm(response_format_model: type[BaseModel], parser_model:
         temperature=None,
         max_tokens=32_000,
         stream=False,
-        timeout=90,
+        timeout=timeout,
         allowed_tries=1,
         reasoning={"effort": "low"},
         response_format=response_format_model,
@@ -161,9 +206,41 @@ async def parse_structured[T](
     wrapper = _get_wrapper_type(output_type)
     schema_model: type[BaseModel] = output_type if wrapper is None else wrapper[0]  # type: ignore[assignment]
 
-    # --- Primary path: constrained json_schema ---
+    # --- Primary path: constrained json_schema, inside what the forecaster's deadline leaves ---
+    budget = _constrained_budget()
+    if budget is None:
+        logger.info("Constrained parse skipped: too little time left before the deadline; using structure_output")
+    else:
+        parsed_value = await _constrained_parse(
+            text, schema_model, wrapper=wrapper, parser_llm=parser_llm, prompt_notes=prompt_notes, budget=budget
+        )
+        if parsed_value is not _NO_PARSE:
+            return parsed_value  # type: ignore[return-value]
+
+    # --- Fallback path: today's exact behavior ---
+    return await structure_output(
+        text_to_structure=text,
+        output_type=output_type,
+        model=parser_llm,
+        additional_instructions=prompt_notes or None,
+    )
+
+
+_NO_PARSE = object()
+
+
+async def _constrained_parse(
+    text: str,
+    schema_model: type[BaseModel],
+    *,
+    wrapper: tuple[type[BaseModel], str] | None,
+    parser_llm: GeneralLlm,
+    prompt_notes: str,
+    budget: float,
+) -> object:
+    """The constrained json_schema parse inside ``budget`` seconds, or ``_NO_PARSE`` on any failure."""
     try:
-        constrained_llm = _build_constrained_llm(schema_model, parser_llm.model)
+        constrained_llm = _build_constrained_llm(schema_model, parser_llm.model, timeout=budget)
 
         # Why: constrained decoding enforces the schema, so the prompt carries only the text and the notes.
         prompt_parts = [
@@ -174,10 +251,10 @@ async def parse_structured[T](
         prompt_parts.append(f"\n\nText:\n{text}")
         prompt = "\n".join(prompt_parts)
 
-        raw_response = await constrained_llm.invoke(prompt)
+        raw_response = await asyncio.wait_for(constrained_llm.invoke(prompt), timeout=budget)
         parsed = schema_model.model_validate_json(raw_response)
         if wrapper is None:
-            return parsed  # type: ignore[return-value]
+            return parsed
         _, list_field = wrapper
         return getattr(parsed, list_field)
 
@@ -188,11 +265,4 @@ async def parse_structured[T](
             type(exc).__name__,
             str(exc)[:200],
         )
-
-    # --- Fallback path: today's exact behavior ---
-    return await structure_output(
-        text_to_structure=text,
-        output_type=output_type,
-        model=parser_llm,
-        additional_instructions=prompt_notes or None,
-    )
+    return _NO_PARSE

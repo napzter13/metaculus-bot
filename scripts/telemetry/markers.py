@@ -633,6 +633,13 @@ MARKER_SPECS: list[MarkerSpec] = [
         ),
     ),
     MarkerSpec(
+        "free_support_skipped",
+        # Why: a support role made no call because every free model of its kind is a live forecaster slot. Receipt: docs/telemetry_markers.md "FREE_SUPPORT_SKIPPED".
+        re.compile(
+            r"FREE_SUPPORT_SKIPPED:\s*role=(?P<role>\S+)\s+configured=(?P<configured>\S+)\s+reason=(?P<reason>\S+)"
+        ),
+    ),
+    MarkerSpec(
         "research_provider",
         # Why: one line per question a free news rung (GDELT) ran for, ok or not, with its request count. Receipt: docs/telemetry_markers.md "RESEARCH_PROVIDER".
         re.compile(

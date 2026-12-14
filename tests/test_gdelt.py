@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import fcntl
 import itertools
 import json
 import logging
@@ -23,6 +24,7 @@ from typing import Any
 import httpx
 import pytest
 
+from kira_scheduler.store import prune_work
 from metaculus_bot.constants import (
     GDELT_GATE_DIR_ENV,
     GDELT_MAX_RECORDS,
@@ -338,9 +340,10 @@ class TestHeadlines:
     @pytest.mark.asyncio
     async def test_a_second_turn_that_comes_too_late_sends_nothing(self, api: _Api, monkeypatch) -> None:
         """The gate wait itself can eat the wall: the check runs again once the turn comes."""
-        monkeypatch.setattr(gdelt, "GDELT_WALL_S", 1.0)
-        monkeypatch.setattr(gdelt, "GDELT_MIN_REQUEST_WALL_LEFT_S", 0.5)
-        monkeypatch.setattr(gdelt, "GDELT_MIN_REQUEST_SPACING_S", 0.45)
+        # Margins in seconds, not tenths, so a loaded machine (up to 2 s of stall) cannot flip the outcome.
+        monkeypatch.setattr(gdelt, "GDELT_WALL_S", 3.0)
+        monkeypatch.setattr(gdelt, "GDELT_MIN_REQUEST_WALL_LEFT_S", 1.0)
+        monkeypatch.setattr(gdelt, "GDELT_MIN_REQUEST_SPACING_S", 0.0)
         api.answers = [(200, "{}"), (200, json.dumps(_recorded()))]
         real_turn = gdelt._GATE.turn
         turns: list[float] = []
@@ -349,7 +352,7 @@ class TestHeadlines:
             granted = await real_turn(max_wait)
             turns.append(max_wait)
             if len(turns) == 2:
-                await asyncio.sleep(0.6)  # granted inside max_wait, but it lands with under 0.5 s of the wall left
+                await asyncio.sleep(2.5)  # granted inside max_wait, but it lands with under 1 s of the wall left
             return granted
 
         monkeypatch.setattr(gdelt._GATE, "turn", late_turn)
@@ -428,61 +431,176 @@ class TestFreeTierLadder:
         assert self._choice() == "gdelt"
 
 
-# A child process taking GDELT turns on a shared gate dir: argv = start epoch, turns, spacing, max_wait.
+# A child process taking GDELT turns on a shared gate dir: argv = ready file, go file, turns, spacing, max_wait.
+# It prints every slot the gate RESERVED for it (an epoch): the gate computes those under the shared lock, so
+# their spacing is exact whatever the machine's load, and no assertion below reads a wall-clock gap.
 _CHILD = """
-import asyncio, sys, time
+import asyncio, pathlib, sys, time
 from metaculus_bot.research import gdelt
-start, turns, spacing, max_wait = float(sys.argv[1]), int(sys.argv[2]), float(sys.argv[3]), float(sys.argv[4])
+ready, go = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+turns, spacing, max_wait = int(sys.argv[3]), float(sys.argv[4]), float(sys.argv[5])
 gdelt.GDELT_MIN_REQUEST_SPACING_S = spacing
+reserve = gdelt._GATE._reserve
+def recording(budget):
+    slot = reserve(budget)
+    print(f"slot {slot!r}", flush=True)
+    return slot
+gdelt._GATE._reserve = recording
 async def main():
     for _ in range(turns):
-        granted = await gdelt._GATE.turn(max_wait)
-        print(f"{granted} {time.time():.4f}", flush=True)
-time.sleep(max(0.0, start - time.time()))
+        print(f"granted {await gdelt._GATE.turn(max_wait)}", flush=True)
+ready.write_text("1")
+deadline = time.monotonic() + 120
+while not go.exists() and time.monotonic() < deadline:
+    time.sleep(0.01)
 asyncio.run(main())
 """
 
 
-def _children(gate_dir: Path, *argv_sets: tuple[float, int, float, float]) -> list[list[tuple[bool, float]]]:
+def _start_children(gate_dir: Path, work: Path, *argv_sets: tuple[int, float, float]) -> list[subprocess.Popen[str]]:
     env = {**os.environ, GDELT_GATE_DIR_ENV: str(gate_dir), "PYTHONPATH": str(Path(__file__).resolve().parent.parent)}
-    procs = [
-        subprocess.Popen(  # this interpreter and a literal program
-            [sys.executable, "-c", _CHILD, *map(str, argv)], env=env, stdout=subprocess.PIPE, text=True
+    procs = []
+    for i, (turns, spacing, max_wait) in enumerate(argv_sets):
+        argv = [str(work / f"ready-{i}"), str(work / "go"), str(turns), str(spacing), str(max_wait)]
+        procs.append(
+            subprocess.Popen(  # this interpreter and a literal program
+                [sys.executable, "-c", _CHILD, *argv], env=env, stdout=subprocess.PIPE, text=True
+            )
         )
-        for argv in argv_sets
-    ]
-    results = []
+    return procs
+
+
+def _release_and_collect(work: Path, procs: list[subprocess.Popen[str]]) -> list[list[str]]:
+    """Wait for every child to be imported and waiting, start them together, and return their lines."""
+    deadline = time.monotonic() + 120
+    while not all((work / f"ready-{i}").exists() for i in range(len(procs))):
+        assert time.monotonic() < deadline, "children never came up"
+        assert all(proc.poll() is None for proc in procs), "a child died before the start"
+        time.sleep(0.05)
+    (work / "go").write_text("1")
+    lines = []
     for proc in procs:
-        out, _ = proc.communicate(timeout=120)
+        out, _ = proc.communicate(timeout=180)
         assert proc.returncode == 0
-        results.append([(line.split()[0] == "True", float(line.split()[1])) for line in out.splitlines()])
-    return results
+        lines.append(out.splitlines())
+    return lines
 
 
 class TestGateAcrossProcesses:
     """Tournament and MiniBench are separate processes that can overlap: one gate, in one dir, for both."""
 
     def test_two_processes_share_the_spacing(self, tmp_path: Path) -> None:
-        start = time.time() + 6  # both children imported and waiting before the first turn
-        a, b = _children(tmp_path, (start, 4, 0.3, 10.0), (start, 4, 0.3, 10.0))
-        stamps = sorted(t for granted, t in a + b if granted)
-        assert len(stamps) == 8
-        gaps = [later - earlier for earlier, later in itertools.pairwise(stamps)]
-        assert min(gaps) >= 0.28, gaps
+        gate, work = tmp_path / "gate", tmp_path / "work"
+        gate.mkdir()
+        work.mkdir()
+        procs = _start_children(gate, work, (4, 0.3, 30.0), (4, 0.3, 30.0))
+        a, b = _release_and_collect(work, procs)
+        assert a.count("granted True") == 4
+        assert b.count("granted True") == 4
+        slots = sorted(float(line.split()[1]) for line in a + b if line.startswith("slot "))
+        assert len(slots) == 8
+        gaps = [later - earlier for earlier, later in itertools.pairwise(slots)]
+        # Exact by construction under the shared lock (a float rounding apart), however loaded the machine.
+        assert min(gaps) >= 0.3 - 1e-6, gaps
 
     def test_a_process_started_inside_anothers_cooldown_honours_it(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setenv(GDELT_GATE_DIR_ENV, str(tmp_path))
-        gdelt._GATE.rate_limited()  # this process met a 429
-        ((only,),) = _children(tmp_path, (0.0, 1, 0.0, 2.0))
-        granted, _ = only
-        assert granted is False, "a fresh process must not send inside the other's 60 s cooldown"
+        gate, work = tmp_path / "gate", tmp_path / "work"
+        gate.mkdir()
+        work.mkdir()
+        monkeypatch.setenv(GDELT_GATE_DIR_ENV, str(gate))
+        asyncio.run(gdelt._GATE.rate_limited())  # this process met a 429: a 60 s cooldown
+        ((*_, granted),) = _release_and_collect(work, _start_children(gate, work, (1, 0.0, 2.0)))
+        assert granted == "granted False", "a fresh process must not send inside the other's cooldown"
 
-    def test_without_a_gate_dir_another_process_is_not_held(self, tmp_path: Path, monkeypatch) -> None:
+    def test_without_a_gate_dir_nothing_is_shared(self, tmp_path: Path, monkeypatch) -> None:
         monkeypatch.delenv(GDELT_GATE_DIR_ENV, raising=False)
-        gdelt._GATE.rate_limited()
+        asyncio.run(gdelt._GATE.rate_limited())
         assert not (tmp_path / "gdelt_gate.json").exists()
+
+
+class TestGateLock:
+    """Review of 5438c41: a stuck lock holder must cost one question its GDELT turn, never hang the loop."""
+
+    @staticmethod
+    def _hold_lock(gate: Path) -> int:
+        fd = os.open(gate / "gdelt_gate.lock", os.O_RDWR | os.O_CREAT, 0o640)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return fd
+
+    @pytest.mark.asyncio
+    async def test_a_held_lock_skips_the_turn_inside_the_lock_wait(self, tmp_path: Path, monkeypatch, caplog) -> None:
+        monkeypatch.setenv(GDELT_GATE_DIR_ENV, str(tmp_path))
+        monkeypatch.setattr(gdelt, "GDELT_GATE_LOCK_WAIT_S", 0.2)
+        fd = self._hold_lock(tmp_path)
+        try:
+            ticks = 0
+
+            async def ticker() -> None:
+                nonlocal ticks
+                while True:
+                    await asyncio.sleep(0.01)
+                    ticks += 1
+
+            beat = asyncio.create_task(ticker())
+            with caplog.at_level(logging.WARNING, logger="metaculus_bot.research.gdelt"):
+                assert await asyncio.wait_for(gdelt._GATE.turn(30.0), timeout=20) is False
+            beat.cancel()
+            assert ticks > 0, "the event loop kept running while the lock was tried"
+            assert any("gate lock busy" in r.getMessage() for r in caplog.records)
+        finally:
+            os.close(fd)
+
+    @pytest.mark.asyncio
+    async def test_a_429_is_shared_off_the_event_loop(self, tmp_path: Path, monkeypatch) -> None:
+        monkeypatch.setenv(GDELT_GATE_DIR_ENV, str(tmp_path))
+        monkeypatch.setattr(gdelt, "GDELT_GATE_LOCK_WAIT_S", 0.5)
+        fd = self._hold_lock(tmp_path)
+        ticks = 0
+
+        async def ticker() -> None:
+            nonlocal ticks
+            while True:
+                await asyncio.sleep(0.01)
+                ticks += 1
+
+        beat = asyncio.create_task(ticker())
+        try:
+            await gdelt._GATE.rate_limited()
+            assert ticks > 0, "the loop kept running while the lock was tried"
+        finally:
+            beat.cancel()
+            os.close(fd)
+
+    @pytest.mark.asyncio
+    async def test_a_429_under_a_held_lock_still_holds_this_process(self, tmp_path: Path, monkeypatch) -> None:
+        monkeypatch.setenv(GDELT_GATE_DIR_ENV, str(tmp_path))
+        monkeypatch.setattr(gdelt, "GDELT_GATE_LOCK_WAIT_S", 0.1)
+        fd = self._hold_lock(tmp_path)
+        try:
+            await gdelt._GATE.rate_limited()
+        finally:
+            os.close(fd)
+        assert await gdelt._GATE.turn(2.0) is False, "the cooldown is still this process's own"
+
+    @pytest.mark.asyncio
+    async def test_a_used_gate_keeps_fresh_mtimes_and_pruning_skips_it(self, tmp_path: Path, monkeypatch) -> None:
+        monkeypatch.setenv(GDELT_GATE_DIR_ENV, str(tmp_path))
+        lock = tmp_path / "gdelt_gate.lock"
+        lock.write_text("")
+        os.utime(lock, (1.0, 1.0))
+        assert await gdelt._GATE.turn(5.0) is True
+        assert lock.stat().st_mtime > time.time() - 600
+        for name in ("gdelt_gate.lock", "gdelt_gate.json"):
+            os.utime(tmp_path / name, (1.0, 1.0))
+        stale = tmp_path / "old.log"
+        stale.write_text("x")
+        os.utime(stale, (1.0, 1.0))
+        assert prune_work(tmp_path) == 1
+        assert not stale.exists()
+        assert (tmp_path / "gdelt_gate.lock").exists()
+        assert (tmp_path / "gdelt_gate.json").exists()
 
 
 class TestGateStamps:
@@ -499,16 +617,21 @@ class TestGateStamps:
 
     @pytest.mark.asyncio
     async def test_a_429_met_elsewhere_while_a_turn_sleeps_cancels_the_turn(self, tmp_path: Path, monkeypatch) -> None:
-        """The slot was reserved before the other process's 429: its cooldown still wins."""
+        """The slot was reserved before the other process's 429: its cooldown still wins. No real clock race:
+        the other process's 429 lands inside the turn's own sleep."""
         monkeypatch.setenv(GDELT_GATE_DIR_ENV, str(tmp_path))
-        monkeypatch.setattr(gdelt, "GDELT_MIN_REQUEST_SPACING_S", 0.6)
-        assert await gdelt._GATE.turn(5.0) is True
-        waiting = asyncio.create_task(gdelt._GATE.turn(5.0))  # reserves the slot 0.6 s out, then sleeps
-        await asyncio.sleep(0.2)
+        monkeypatch.setattr(gdelt, "GDELT_MIN_REQUEST_SPACING_S", 3.0)
+        assert await gdelt._GATE.turn(10.0) is True
         stamp = tmp_path / "gdelt_gate.json"
-        other = json.loads(stamp.read_text())
-        stamp.write_text(json.dumps({**other, "cooldown_until": time.time() + 30}))  # the other process's 429
-        assert await waiting is False
+        slept: list[float] = []
+
+        async def other_process_429_meanwhile(seconds: float) -> None:
+            slept.append(seconds)
+            stamp.write_text(json.dumps({**json.loads(stamp.read_text()), "cooldown_until": time.time() + 60}))
+
+        monkeypatch.setattr(gdelt, "_sleep", other_process_429_meanwhile)
+        assert await gdelt._GATE.turn(10.0) is False
+        assert slept, "the turn had a slot to wait for"
 
     @pytest.mark.asyncio
     async def test_a_cooldown_in_the_stamp_file_holds_this_process(self, tmp_path: Path, monkeypatch) -> None:
