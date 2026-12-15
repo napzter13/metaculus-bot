@@ -306,21 +306,28 @@ FREE_TIER_FORECASTER_MODELS: tuple[str, ...] = (
 )
 # The free tier's standby forecaster: started for a question only once one of the three slots has dropped
 # (an error, or FORECASTER_SOFT_DEADLINE), so the median stays a median of three. nemotron-3.5-lightning forecast
-# cleanly in 97 s in the 2026-12-14 probe. It counts as a live forecaster slug, so no support role runs on it,
-# and it has no fallback: delisted, or already running as a healed slot, there is simply no standby.
-# Receipt: docs/constants.md "FREE_TIER_STANDBY_FORECASTER_MODEL".
+# cleanly in 85 to 162 s in four live probes. It is ALSO the plain support stand-in (FREE_TIER_SUPPORT_MODEL_
+# FALLBACKS[0]): the live logs show the headroom to share it (queue 6: 0 429s in its 101 stand-in calls over the
+# 24 h after ac4b9c6, against at most one standby call per drop, 6 drops that day). No fallback: delisted, or
+# already running as a healed slot, there is simply no standby. Receipt: docs/constants.md
+# "FREE_TIER_STANDBY_FORECASTER_MODEL".
 FREE_TIER_STANDBY_FORECASTER_MODEL: str = "openrouter/nvidia/nemotron-3.5-lightning:free"
-# The standby's own soft deadline, three times its probe latency: it starts after a slot already took up to
-# FORECASTER_SOFT_DEADLINE, so it must not take as long again. It starts only while the question still has this
-# plus WALL_CLOCK_STACKING_MIN_BUDGET left. Receipt: docs/constants.md "FREE_TIER_STANDBY_FORECASTER_MODEL".
+# The standby's own soft deadline, about twice its slowest probe (162 s): it starts after a slot already took up
+# to FORECASTER_SOFT_DEADLINE, so it must not take as long again. It starts only while the question still has
+# this plus the stacking floor left (stacking_route.stacking_budget_floor_s), so it never causes a stacker skip.
+# Receipt: docs/constants.md "FREE_TIER_STANDBY_FORECASTER_MODEL".
 FREE_TIER_STANDBY_SOFT_DEADLINE_S: int = 300
 # The repo's own bake-off-winning free extractor; 262k window, 32k output. Receipt: "support_model_route".
 FREE_TIER_SUPPORT_MODEL: str = "openrouter/google/gemma-4-31b-it:free"
 # Ordered stand-ins when the public model list drops FREE_TIER_SUPPORT_MODEL (support roles and the free
-# parser alike), each capping completions at or above UTILITY_MODEL_CONFIG's 32k. gemma-4-26b lost the parser
-# bake-off (nulls) but beats a dead slug. nemotron-3.5-lightning is no longer here: it is the standby
-# forecaster (FREE_TIER_STANDBY_FORECASTER_MODEL). Receipt: docs/constants.md "Self-healing free roster".
+# parser alike), each capping completions at or above UTILITY_MODEL_CONFIG's 32k. lightning first, by the live
+# logs (queue 6, the 24 h after ac4b9c6): its 101 stand-in calls had 0 429s; the financial classifier (32/32)
+# and the parser (5/5) got every answer, but it is too slow for the market query author (0/32 inside its 20 s
+# wall) and ranker (2/32 inside 60 s). gemma-4-26b lost the parser bake-off (nulls) and answered 429 on 5 of 6 probed
+# parses, so it is second. lightning is also the standby forecaster (FREE_TIER_STANDBY_FORECASTER_MODEL).
+# Receipt: docs/constants.md "Self-healing free roster".
 FREE_TIER_SUPPORT_MODEL_FALLBACKS: tuple[str, ...] = (
+    "openrouter/nvidia/nemotron-3.5-lightning:free",
     "openrouter/google/gemma-4-26b-a4b-it:free",
     "openrouter/z-ai/glm-5.3:free",
 )

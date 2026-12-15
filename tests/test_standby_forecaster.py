@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Coroutine, Iterator
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -18,8 +19,9 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from forecasting_tools import BinaryQuestion, GeneralLlm, ReasonedPrediction
 
+from kira_scheduler import store
 from main import TemplateForecaster
-from metaculus_bot import fallback_openrouter, free_roster, llm_configs
+from metaculus_bot import free_roster, llm_configs, stacking_route
 from metaculus_bot.aggregation_strategies import AggregationStrategy
 from metaculus_bot.constants import (
     FORECASTER_FREE_TIER_ENABLED_ENV,
@@ -37,6 +39,7 @@ from metaculus_bot.constants import (
 from metaculus_bot.fallback_openrouter import FreeSupportLlm, build_free_support_llm, live_free_forecaster_slugs
 from metaculus_bot.free_roster import check_free_roster
 from metaculus_bot.llm_setup import prepare_llm_config
+from metaculus_bot.time_budget import QuestionTimeBudget
 
 _SLOTS = ("slot/ultra:free", "slot/muse:free", "slot/vl:free")
 _STANDBY = "standby/lightning:free"
@@ -224,6 +227,174 @@ class TestTheFanOut:
         assert bot._forecasters_dropped_count == 2  # the slot that raised, and the standby at the wall
 
 
+def _survivor_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.getMessage().startswith("FORECASTERS_SURVIVED:")]
+
+
+class TestSlotHealthStaysVisible:
+    """Queue 6: the survivor and wall-clock lines count the configured slots; a standby is reported apart."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("script", "survived", "standby"),
+        [
+            pytest.param({_SLOTS[0]: "raise"}, "2/3", " standby=1", id="standby-answered"),
+            pytest.param({_SLOTS[0]: "raise", _STANDBY: "raise"}, "2/3", " standby=0", id="standby-failed"),
+            pytest.param({_SLOTS[0]: "raise", _SLOTS[1]: "timeout"}, "1/3", " standby=1", id="two-drops"),
+            pytest.param({}, "3/3", "", id="no-drop-no-field"),
+        ],
+    )
+    async def test_the_survivor_line(
+        self, script: dict[str, str], survived: str, standby: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.INFO, logger="metaculus_bot.forecaster")
+        await _fan_out(_bot(), _Roster(script))
+        (line,) = _survivor_lines(caplog)
+        assert line.startswith(f"FORECASTERS_SURVIVED: question=47338 survived={survived} models=")
+        assert line.endswith(standby) if standby else "standby=" not in line
+
+    @pytest.mark.asyncio
+    async def test_an_unpublished_question_counts_slots_apart_too(self, caplog: pytest.LogCaptureFixture) -> None:
+        """The scheduler reads the "Only k/n" line as survival as well: three dead slots and a live standby are 0/3."""
+        caplog.set_level(logging.INFO, logger="metaculus_bot.forecaster")
+        bot = _bot()
+        bot.min_forecasters_to_publish = 2
+        with pytest.raises(Exception, match="Only 0/3 forecasters succeeded"):
+            await _fan_out(bot, _Roster(dict.fromkeys(_SLOTS, "raise")))
+        errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+        assert errors == ["Only 0/3 forecasters succeeded for Q 47338 standby=1 (need >= 2); skipping publication."]
+        assert store._UNPUBLISHED_RE.search(errors[0])[1] == "0"  # type: ignore[index]
+        assert 47338 not in bot._standby_started_for
+
+    @pytest.mark.asyncio
+    async def test_a_stale_start_mark_from_an_earlier_attempt_is_cleared(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """An attempt that raised before its survivor line left its mark; the next fan-out starts clean."""
+        caplog.set_level(logging.INFO, logger="metaculus_bot.forecaster")
+        bot = _bot()
+        bot._standby_started_for.add(47338)
+        await _fan_out(bot, _Roster({}))
+        (line,) = _survivor_lines(caplog)
+        assert "standby=" not in line
+
+    @pytest.mark.asyncio
+    async def test_a_paid_roster_never_reports_a_standby(self, caplog: pytest.LogCaptureFixture) -> None:
+        caplog.set_level(logging.INFO, logger="metaculus_bot.forecaster")
+        await _fan_out(_bot(standby=False), _Roster({_SLOTS[0]: "raise"}))
+        (line,) = _survivor_lines(caplog)
+        assert "survived=2/3" in line
+        assert "standby=" not in line
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("script", "expected"),
+        [
+            pytest.param(
+                {_SLOTS[0]: "raise", _STANDBY: "hang"},
+                "forecasters_completed=3/3 cancelled=0",
+                id="standby-cancelled",
+            ),
+            pytest.param(
+                {_SLOTS[0]: "raise", _SLOTS[1]: "hang"},
+                "forecasters_completed=2/3 cancelled=1",
+                id="slot-cancelled-standby-completed",
+            ),
+        ],
+    )
+    async def test_the_wallclock_line_keeps_slot_denominators(
+        self, script: dict[str, str], expected: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.WARNING, logger="metaculus_bot.forecaster")
+        bot = _bot()
+        roster = _Roster(script)
+        budget = MagicMock(close_limited=False)
+        # The first wait and the standby's start see room; every later wait hits the wall at once.
+        remaining = iter([1000.0, 1000.0])
+        budget.remaining_s.side_effect = lambda: next(remaining, 0.05)
+        budget.elapsed_s.return_value = 0.0
+        coros: list[Coroutine[Any, Any, ReasonedPrediction[Any]]] = [
+            roster(None, "research", llm) for llm in bot._forecaster_llms
+        ]
+        await bot._gather_predictions_with_wall_clock(
+            coros, 47338, budget, standby=lambda: roster(None, "research", bot._standby_forecaster_llm)
+        )
+        (line,) = [r.getMessage() for r in caplog.records if r.getMessage().startswith("WALLCLOCK_ABORT:")]
+        standby = "cancelled" if script.get(_STANDBY) == "hang" else "completed"
+        assert expected in line
+        assert line.endswith(f" standby={standby}")
+
+
+async def _answer() -> ReasonedPrediction[Any]:
+    return ReasonedPrediction(prediction_value=0.5, reasoning="Model: standby\n\nok")
+
+
+class TestTheStandbyNeverCostsTheStacker:
+    """Queue 6: the standby starts only with the stacking floor left beyond its own deadline, the same floor
+    ``_skip_stacking_for_budget`` applies, so it never causes a stacker skip the roster alone would not have."""
+
+    @pytest.mark.parametrize("strategy", list(AggregationStrategy))
+    @pytest.mark.parametrize("close_limited", [True, False])
+    def test_the_floor_is_the_stackers_own(self, strategy: AggregationStrategy, close_limited: bool) -> None:
+        pipeline = MagicMock(strategy=strategy)
+        budget = MagicMock(close_limited=close_limited)
+        stacking = strategy in (AggregationStrategy.STACKING, AggregationStrategy.CONDITIONAL_STACKING)
+        extra = stacking_route._stacking_budget_required_s(pipeline) if stacking and close_limited else 0.0
+        assert stacking_route.stacking_budget_floor_s(pipeline, budget) == WALL_CLOCK_STACKING_MIN_BUDGET + extra
+
+    @pytest.mark.parametrize("close_limited", [True, False])
+    @pytest.mark.parametrize("margin", [-20.0, 20.0])
+    def test_a_started_standby_leaves_the_stacker_its_floor(
+        self, close_limited: bool, margin: float, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        bot = _bot()
+        bot._pipeline.strategy = AggregationStrategy.CONDITIONAL_STACKING
+        floor = stacking_route.stacking_budget_floor_s(bot._pipeline, MagicMock(close_limited=close_limited))
+        remaining = FREE_TIER_STANDBY_SOFT_DEADLINE_S + floor + margin
+        budget = QuestionTimeBudget(
+            total_s=remaining, started_at=time.monotonic(), close_time=None, close_limited=close_limited
+        )
+        started: list[bool] = []
+
+        async def _run() -> None:
+            dropped = asyncio.create_task(asyncio.sleep(0))
+            await dropped
+            task = bot._start_standby(_answer, dropped=dropped, task_model={}, qid=47338, time_budget=budget)
+            started.append(task is not None)
+            if task is not None:
+                await task
+
+        asyncio.run(_run())
+        assert started == [margin > 0]
+        if margin > 0:
+            # Had the standby used its whole deadline, the stacker would still see its floor.
+            after = QuestionTimeBudget(
+                total_s=remaining - FREE_TIER_STANDBY_SOFT_DEADLINE_S - 1,
+                started_at=time.monotonic(),
+                close_time=None,
+                close_limited=close_limited,
+            )
+            assert not stacking_route._skip_stacking_for_budget(bot._pipeline, _question(), 47338, after)
+
+    def test_the_review_case_a_close_limited_stack_is_not_started_on_the_static_floor(self) -> None:
+        """300 + 90 + 20 s left on a close-limited budget under stacking: the old rule started the standby."""
+        bot = _bot()
+        bot._pipeline.strategy = AggregationStrategy.CONDITIONAL_STACKING
+        budget = QuestionTimeBudget(
+            total_s=FREE_TIER_STANDBY_SOFT_DEADLINE_S + WALL_CLOCK_STACKING_MIN_BUDGET + 20,
+            started_at=time.monotonic(),
+            close_time=None,
+            close_limited=True,
+        )
+
+        async def _run() -> object:
+            dropped = asyncio.create_task(asyncio.sleep(0))
+            await dropped
+            return bot._start_standby(_answer, dropped=dropped, task_model={}, qid=47338, time_budget=budget)
+
+        assert asyncio.run(_run()) is None
+
+
 class TestTheRealSoftDeadline:
     @pytest.mark.asyncio
     async def test_a_slow_slot_at_its_soft_deadline_starts_the_standby_which_has_its_own(
@@ -232,7 +403,7 @@ class TestTheRealSoftDeadline:
         caplog.set_level(logging.INFO, logger="metaculus_bot.forecaster")
         monkeypatch.setattr("metaculus_bot.forecaster.FORECASTER_SOFT_DEADLINE", 0.2)
         monkeypatch.setattr("metaculus_bot.forecaster.FREE_TIER_STANDBY_SOFT_DEADLINE_S", 0.2)
-        monkeypatch.setattr("metaculus_bot.forecaster.WALL_CLOCK_STACKING_MIN_BUDGET", 0)
+        monkeypatch.setattr("metaculus_bot.stacking_route.WALL_CLOCK_STACKING_MIN_BUDGET", 0)
         bot = _bot()
 
         async def _predict(question: Any, research: str, llm: Any, chart_b64: Any) -> ReasonedPrediction[float]:
@@ -268,7 +439,7 @@ class TestTheStandbysOwnDeadline:
         """Slot deadline 0.2 s, standby 2.0 s, standby answers in 0.6 s: it lands only under its own deadline."""
         monkeypatch.setattr("metaculus_bot.forecaster.FORECASTER_SOFT_DEADLINE", 0.2)
         monkeypatch.setattr("metaculus_bot.forecaster.FREE_TIER_STANDBY_SOFT_DEADLINE_S", 2.0)
-        monkeypatch.setattr("metaculus_bot.forecaster.WALL_CLOCK_STACKING_MIN_BUDGET", 0)
+        monkeypatch.setattr("metaculus_bot.stacking_route.WALL_CLOCK_STACKING_MIN_BUDGET", 0)
         bot = _bot()
 
         async def _predict(question: Any, research: str, llm: Any, chart_b64: Any) -> ReasonedPrediction[float]:
@@ -294,38 +465,41 @@ class TestTheStandbysOwnDeadline:
 
 
 class TestTheStandbyModel:
-    def test_the_standby_is_no_slot_and_no_support_model(self) -> None:
-        support = {
-            FREE_TIER_SUPPORT_MODEL,
-            *FREE_TIER_SUPPORT_MODEL_FALLBACKS,
+    def test_the_chosen_lists(self) -> None:
+        """Queue 6, by the live logs of the 24 h after ac4b9c6: lightning answered every financial-classifier (32/32)
+        and parser (5/5) stand-in call with no 429 in 101, so it stays the plain support stand-in, and shares
+        itself with the standby; gemma-4-26b (429 on 5 of 6 probed parses, lost the parser bake-off) is second."""
+        assert FREE_TIER_STANDBY_FORECASTER_MODEL == "openrouter/nvidia/nemotron-3.5-lightning:free"
+        assert FREE_TIER_SUPPORT_MODEL_FALLBACKS == (
+            FREE_TIER_STANDBY_FORECASTER_MODEL,
+            "openrouter/google/gemma-4-26b-a4b-it:free",
+            "openrouter/z-ai/glm-5.3:free",
+        )
+        assert FREE_TIER_STANDBY_FORECASTER_MODEL not in FREE_TIER_FORECASTER_MODELS
+        assert FREE_TIER_STANDBY_FORECASTER_MODEL not in {
             FREE_TIER_STRUCTURED_SUPPORT_MODEL,
             *FREE_TIER_STRUCTURED_SUPPORT_MODEL_FALLBACKS,
         }
-        assert FREE_TIER_STANDBY_FORECASTER_MODEL not in {*FREE_TIER_FORECASTER_MODELS, *support}
-        assert FREE_TIER_STANDBY_FORECASTER_MODEL.endswith(":free")
 
     def test_paid_has_no_standby(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(FORECASTER_FREE_TIER_ENABLED_ENV, raising=False)
         assert llm_configs.build_standby_forecaster_llm() is None
         assert live_free_forecaster_slugs() == frozenset()
 
-    def test_free_builds_the_standby_as_a_slot_and_keeps_support_off_it(self, free_mode: None) -> None:
+    def test_free_builds_the_standby_as_a_slot_but_no_live_slot(self, free_mode: None) -> None:
         standby = llm_configs.build_standby_forecaster_llm()
         assert standby is not None
         assert standby.model == FREE_TIER_STANDBY_FORECASTER_MODEL
         assert standby.allowed_tries == 1  # a slot's config, not a support role's
-        assert FREE_TIER_STANDBY_FORECASTER_MODEL in live_free_forecaster_slugs()
+        assert live_free_forecaster_slugs() == frozenset(FREE_TIER_FORECASTER_MODELS)
 
-    def test_a_support_role_never_stands_in_on_the_standby(
-        self, free_mode: None, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Were lightning still a support fallback, the live-slug rule alone must keep the stand-in off it."""
-        monkeypatch.setattr(
-            fallback_openrouter, "FREE_TIER_SUPPORT_MODEL_FALLBACKS", (FREE_TIER_STANDBY_FORECASTER_MODEL,)
-        )
-        llm = build_free_support_llm("market_ranker", structured=False)
+    @pytest.mark.parametrize("role", ["market_ranker", "financial_classifier", "market_query_author"])
+    def test_the_plain_support_stand_in_shares_the_standby(self, free_mode: None, role: str) -> None:
+        llm = build_free_support_llm(role, structured=False)
         assert isinstance(llm, FreeSupportLlm)
-        assert llm.alternate_model is None
+        assert llm.model == FREE_TIER_SUPPORT_MODEL
+        assert llm.alternate_model == FREE_TIER_STANDBY_FORECASTER_MODEL
+        assert llm_configs._build_parser_llm().alternate_model == FREE_TIER_STANDBY_FORECASTER_MODEL  # type: ignore[attr-defined]
 
     @pytest.mark.parametrize(
         ("listed", "expected"),

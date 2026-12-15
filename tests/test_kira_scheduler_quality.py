@@ -237,6 +237,30 @@ class TestANewReasonIsNeverBuriedBehindAStandingOne:
         ), summary
 
 
+class TestTheStandbyNeverMasksASlot:
+    """Queue 6: a free standby that answered for a dropped slot is reported apart (``standby=1``); the streak
+    counts the configured slots, so three questions each carried by one slot and the standby are still amber."""
+
+    def test_slot_survival_counts_without_the_standby(self, tmp_path: Path) -> None:
+        line = "FORECASTERS_SURVIVED: question={q} survived=1/3 models=a:free,lightning:free standby=1"
+        sched = _walk(tmp_path, [[line.format(q=q) for q in range(LOW_SURVIVAL_AMBER_STREAK)]])
+        assert _view(sched)["low_survival_streak"] == LOW_SURVIVAL_AMBER_STREAK
+        assert _view(sched)["last_survival"] == "1/3"
+        assert _status(sched)["health"] == "amber"
+
+    def test_a_delisted_standby_is_no_roster_problem(self, tmp_path: Path) -> None:
+        standby_swap = (
+            "FREE_ROSTER_SWAP: role=forecaster_standby configured=openrouter/nvidia/nemotron-3.5-lightning:free "
+            "replacement=none"
+        )
+        sched = _walk(tmp_path, [[standby_swap, _CHECK_OK]])
+        assert _view(sched)["roster_swaps"] == []
+        assert _status(sched)["health"] == "green"
+        both = _walk(tmp_path / "both", [[standby_swap, _SWAP, _CHECK_OK]])
+        assert _view(both)["roster_swaps"] == ["qwen3.8-27b->glm-5.3"]
+        assert _status(both)["health"] == "amber"
+
+
 class TestRosterSwap:
     def test_a_swap_is_amber_until_a_clean_check(self, tmp_path: Path) -> None:
         sched = _walk(tmp_path, [[_SWAP, _CHECK_OK]])

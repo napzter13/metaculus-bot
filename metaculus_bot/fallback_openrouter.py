@@ -573,11 +573,14 @@ def free_standby_forecaster_slug() -> str | None:
 
 
 def live_free_forecaster_slugs() -> frozenset[str]:
-    """The slugs the free forecasters run on in this process (slots and standby, swaps applied); empty when paid."""
+    """The slugs the three free forecaster slots run on in this process (swaps applied); empty when paid.
+
+    Not the standby: it runs only on a question a slot dropped out of, and the live logs show the headroom for
+    the support stand-in to share it (docs/constants.md "FREE_TIER_STANDBY_FORECASTER_MODEL").
+    """
     if not forecaster_free_tier_enabled():
         return frozenset()
-    standby = free_standby_forecaster_slug()
-    return _free_forecaster_slot_slugs() | ({standby} if standby is not None else frozenset())
+    return _free_forecaster_slot_slugs()
 
 
 def build_free_support_llm(role: str, *, structured: bool, **kwargs: Any) -> GeneralLlm:

@@ -819,7 +819,10 @@ The positive per-question counterpart to `FORECASTER_DROPS`, emitted by
 published comment and so is effectively never in a run log), this one is on stdout, which makes
 historical survivor counts queryable from the telemetry archive alone.
 
-`models` is a comma-joined slug list; OpenRouter slugs contain no spaces, so `\S+` takes the whole
+`survived=k/n` counts the configured slots only. When the free standby forecaster was started for the
+question, an optional trailing `standby=1` (it answered) or `standby=0` (it did not) follows, and its slug is
+in `models`; the scheduler's survival streak reads `k/n` alone, so a standby never masks a slot that keeps
+dropping. `models` is a comma-joined slug list; OpenRouter slugs contain no spaces, so `\S+` takes the whole
 field. It is deliberately NOT in `_RAW_FIELDS`: a comma-joined string coerces to itself
 (`coerce_value` only converts numeric-looking text), and the "unknown" sentinel is not in
 `_NONE_SENTINELS`, so it survives verbatim either way. `qid_kind` is `question_id`
@@ -1092,7 +1095,9 @@ semicolon rather than as one `\S+` token. `qid_kind` is `question_id` (`forecast
 
 Per-question WARN when the close-derived budget ran out with forecasters still running
 (`forecaster.py:_gather_predictions_with_wall_clock`): seconds elapsed, how many of the configured
-forecasters had finished, how many were cancelled, and the budget left, negative once overrun.
+forecasters had finished, how many were cancelled, and the budget left, negative once overrun. Both counts
+cover the configured slots only; a free standby that was started adds an optional trailing
+`standby=completed` or `standby=cancelled`.
 Each cancelled member also lands in `FORECASTER_DROPS` as `timeout_wall_clock`, but that is a
 per-run count; this is the per-question record of a missed deadline. The emitter spells the ref
 `qid=` and the regex names the group `question` so the record is stamped like every other

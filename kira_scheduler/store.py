@@ -37,6 +37,9 @@ _PRIMARY_RE = re.compile(
     r"(?:\s+fallback=(?P<fallback>\S+))?"
 )
 _ROSTER_CHECK_RE = re.compile(r"FREE_ROSTER_CHECK:\s*status=(?P<status>\S+)")
+# Free-roster roles whose swap is no roster problem: the bot's standby forecaster runs only on a question a slot
+# dropped out of, so a delisted standby (a swap to none) leaves the three configured slots exactly as they were.
+_NON_ROSTER_SWAP_ROLES = frozenset({"forecaster_standby"})
 _ROSTER_SWAP_RE = re.compile(
     r"FREE_ROSTER_SWAP:\s*role=(?P<role>\S+)\s+configured=(?P<configured>\S+)\s+replacement=(?P<replacement>\S+)"
 )
@@ -135,6 +138,14 @@ def summarize_log(path: Path) -> dict[str, Any]:
     }
 
 
+def _roster_swap(line: str) -> str | None:
+    """``configured->replacement`` for a FREE_ROSTER_SWAP line that touches the roster, else None."""
+    match = _ROSTER_SWAP_RE.search(line)
+    if match is None or match["role"] in _NON_ROSTER_SWAP_ROLES:
+        return None
+    return f"{_short_slug(match['configured'])}->{_short_slug(match['replacement'])}"
+
+
 def scan_quality(path: Path) -> dict[str, Any]:
     """The run-quality facts in a finished run's WHOLE log (not the tail: a long run's early questions
     would fall outside it), in log order.
@@ -155,8 +166,8 @@ def scan_quality(path: Path) -> dict[str, Any]:
                     survival.append((int(match.group(1)), int(match.group(2))))
                 elif (match := _PRIMARY_RE.search(line)) is not None:
                     primary.append((match["provider"], match["status"], match["fallback"]))
-                elif (match := _ROSTER_SWAP_RE.search(line)) is not None:
-                    swaps.append(f"{_short_slug(match['configured'])}->{_short_slug(match['replacement'])}")
+                elif (swap := _roster_swap(line)) is not None:
+                    swaps.append(swap)
                 elif (match := _ROSTER_CHECK_RE.search(line)) is not None:
                     checked = checked or match["status"] == "ok"
     except OSError:

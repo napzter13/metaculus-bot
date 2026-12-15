@@ -368,8 +368,6 @@ class TestSupportNeverOnAForecasterSlot:
         check_free_roster(llm_configs.free_roster_roles(), fetch=lambda: listed)
         live = {llm.model for llm in llm_configs.build_free_tier_run_llms()["forecasters"]}
         assert len(live) == 3
-        standby = llm_configs.build_standby_forecaster_llm()
-        live |= {standby.model} if standby is not None else set()
         for llm in _every_support_llm():
             if isinstance(llm, UnavailableFreeSupportLlm):
                 continue

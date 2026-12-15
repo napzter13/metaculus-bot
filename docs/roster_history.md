@@ -112,7 +112,9 @@ became the free tier's standby: started for a question only once a slot has drop
 median stays a median of three (docs/constants.md "FREE_TIER_STANDBY_FORECASTER_MODEL", which holds the
 run-log evidence that chose it over a longer soft deadline). Three more live free calls on the same
 numeric prompt and research, under its 300 s soft deadline: 161.5, 84.8 and 142.8 s, each `rung=block`.
-It left the support fallbacks, so no support role spends its rate limit. A config-era boundary.
+Queue 5 also took it out of the support fallbacks; queue 6 (2026-12-15) put it back first, on the live logs
+(0 429s in its 101 support stand-in calls over the first 24 h of ac4b9c6; docs/constants.md
+"FREE_TIER_STANDBY_FORECASTER_MODEL"), so the standby and the support stand-in share it. A config-era boundary.
 
 ## Support models
 

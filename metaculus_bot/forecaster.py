@@ -44,7 +44,6 @@ from metaculus_bot.constants import (
     PER_QUESTION_WALL_CLOCK_DEADLINE,
     TIME_BUDGET_MIN_VIABLE_S,
     TS_ANCHOR_CHART_ENABLED_ENV,
-    WALL_CLOCK_STACKING_MIN_BUDGET,
     env_flag_enabled,
 )
 from metaculus_bot.degradation_counters import (
@@ -85,7 +84,7 @@ from metaculus_bot.research.providers import (
     ResearchCallable,
 )
 from metaculus_bot.research.timeseries_anchor import _session_charts
-from metaculus_bot.stacking_route import route_after_forecasts
+from metaculus_bot.stacking_route import route_after_forecasts, stacking_budget_floor_s
 from metaculus_bot.structured_parse import parse_deadline
 from metaculus_bot.time_budget import (
     QuestionTimeBudget,
@@ -102,6 +101,30 @@ logger = logging.getLogger(__name__)
 _CLOSE_TIME_MAX = datetime.max.replace(tzinfo=UTC)
 
 load_environment()
+
+
+def _log_wallclock_abort(
+    qid: int,
+    *,
+    tasks: list[asyncio.Task[Any]],
+    n_slots: int,
+    pending: set[asyncio.Task[Any]],
+    time_budget: QuestionTimeBudget,
+    remaining: float,
+) -> None:
+    """WALLCLOCK_ABORT over the configured slots (``tasks[:n_slots]``); a started standby is reported apart."""
+    slots = tasks[:n_slots]
+    standby = f" standby={'cancelled' if tasks[n_slots] in pending else 'completed'}" if len(tasks) > n_slots else ""
+    logger.warning(
+        "WALLCLOCK_ABORT: qid=%s elapsed=%.1fs forecasters_completed=%d/%d cancelled=%d remaining_budget=%.1fs%s",
+        qid,
+        time_budget.elapsed_s(),
+        sum(task not in pending for task in slots),
+        n_slots,
+        sum(task in pending for task in slots),
+        remaining,
+        standby,
+    )
 
 
 def _ended_in_exception(task: asyncio.Task[Any]) -> bool:
@@ -175,6 +198,8 @@ class TemplateForecaster(CompactLoggingForecastBot):
         self._forecaster_llms: list[GeneralLlm] = setup.forecaster_llms
         # Free tier only: started for a question once one of _forecaster_llms has dropped out of it.
         self._standby_forecaster_llm: GeneralLlm | None = setup.standby_forecaster_llm
+        # Questions whose standby was started; read (and dropped) by the survivor line.
+        self._standby_started_for: set[int] = set()
         self._analyzer_llm: GeneralLlm | None = setup.analyzer_llm
         normalized_llms: dict[str, str | GeneralLlm] = setup.normalized_llms
         predictions_per_research_report = setup.predictions_per_report
@@ -580,10 +605,10 @@ class TemplateForecaster(CompactLoggingForecastBot):
             task = asyncio.create_task(coro, name=f"forecaster:{idx}:q{qid_for_log}")
             tasks.append(task)
             task_model[task] = self._forecaster_llms[idx].model if idx < len(self._forecaster_llms) else "unknown"
+        self._standby_started_for.discard(qid_for_log)
         done_set, pending_set = await self._wait_for_roster(
             tasks, task_model, qid_for_log, time_budget, standby=standby
         )
-        n_total = len(tasks)
         remaining = time_budget.remaining_s()
         if pending_set:
             for pending in pending_set:
@@ -596,14 +621,13 @@ class TemplateForecaster(CompactLoggingForecastBot):
                     qid=qid_for_log,
                     cause=DROP_CAUSE_TIMEOUT_WALL_CLOCK,
                 )
-            logger.warning(
-                "WALLCLOCK_ABORT: qid=%s elapsed=%.1fs forecasters_completed=%d/%d cancelled=%d remaining_budget=%.1fs",
+            _log_wallclock_abort(
                 qid_for_log,
-                time_budget.elapsed_s(),
-                len(done_set),
-                n_total,
-                len(pending_set),
-                remaining,
+                tasks=tasks,
+                n_slots=len(coros),
+                pending=pending_set,
+                time_budget=time_budget,
+                remaining=remaining,
             )
 
         # Sort by task name (stable across runs) since asyncio.wait returns sets.
@@ -662,6 +686,61 @@ class TemplateForecaster(CompactLoggingForecastBot):
                 standby = None  # once per question, started or not
         return done_set, pending_set
 
+    def _publish_guard_and_survivors(
+        self,
+        qid_for_log: int,
+        valid_predictions: list[ReasonedPrediction[Any]],
+        exception_group: ExceptionGroup | None,
+    ) -> list[str | None]:
+        """Raise below ``min_forecasters_to_publish``; else log FORECASTERS_SURVIVED. Returns each display name.
+
+        A standby's answer counts toward publishing, but both lines count the configured slots and report the
+        standby apart, so a standby never masks a slot's health.
+        """
+        n_valid = len(valid_predictions)
+        n_slots_valid, standby_note = self._slot_survival(qid_for_log, valid_predictions)
+        # Min-forecasters guard: raising skips this question alone; the counter reddens CI at the end of the run.
+        if n_valid < self.min_forecasters_to_publish:
+            self._questions_failed_to_publish += 1
+            msg = (
+                f"Only {n_slots_valid}/{len(self._forecaster_llms)} forecasters succeeded for Q {qid_for_log}"
+                f"{standby_note} (need >= {self.min_forecasters_to_publish}); skipping publication."
+            )
+            logger.error(msg)
+            if exception_group is not None:
+                self._reraise_exception_with_prepended_message(exception_group, msg)
+            raise RuntimeError(msg)
+
+        # Accumulated, not assigned, so several research reports still match the per-model bullet count.
+        self._contributing_forecasters[qid_for_log] += n_valid
+
+        # Read off each prediction's Model: prefix, not the roster, so a degraded run is never relabelled as full.
+        survivor_names = [extract_model_display_name_from_reasoning(pred.reasoning) for pred in valid_predictions]
+        survivor_models = sorted(filter(None, survivor_names))
+        logger.info(
+            "FORECASTERS_SURVIVED: question=%s survived=%d/%d models=%s%s",
+            qid_for_log,
+            n_slots_valid,
+            len(self._forecaster_llms),
+            ",".join(survivor_models) if survivor_models else "unknown",
+            standby_note,
+        )
+        return survivor_names
+
+    def _slot_survival(self, qid: int, valid_predictions: list[ReasonedPrediction[Any]]) -> tuple[int, str]:
+        """How many configured slots answered, and the ``" standby=N"`` note (empty when no standby was started).
+
+        The survivor lines count the configured slots and report the standby apart, so a standby never masks a
+        slot's health in the scheduler's survival streak. The standby's answer is read off the ``Model:`` prefix
+        ``_make_prediction`` puts on every prediction; the standby is never one of the slots' slugs.
+        """
+        if qid not in self._standby_started_for or self._standby_forecaster_llm is None:
+            return len(valid_predictions), ""
+        self._standby_started_for.discard(qid)
+        prefix = f"Model: {self._standby_forecaster_llm.model}\n"
+        answered = sum(pred.reasoning.startswith(prefix) for pred in valid_predictions)
+        return len(valid_predictions) - answered, f" standby={answered}"
+
     def _standby_kwargs(
         self, question: MetaculusQuestion, research: str, *, qid: int, chart_b64: str | None
     ) -> dict[str, Callable[[], Coroutine[Any, Any, ReasonedPrediction[Any]]]]:
@@ -695,7 +774,7 @@ class TemplateForecaster(CompactLoggingForecastBot):
         """Start the standby for a question a roster task dropped out of, unless the budget cannot hold it."""
         standby_model = self._standby_forecaster_llm.model if self._standby_forecaster_llm is not None else "unknown"
         dropped_model = task_model.get(dropped, "unknown")
-        needed = FREE_TIER_STANDBY_SOFT_DEADLINE_S + WALL_CLOCK_STACKING_MIN_BUDGET
+        needed = FREE_TIER_STANDBY_SOFT_DEADLINE_S + stacking_budget_floor_s(self._pipeline, time_budget)
         if time_budget.remaining_s() < needed:
             logger.warning(
                 "FORECASTER_STANDBY: question=%s dropped=%s standby=%s action=skipped reason=budget",
@@ -712,6 +791,7 @@ class TemplateForecaster(CompactLoggingForecastBot):
         )
         task = asyncio.create_task(standby(), name=f"forecaster:standby:q{qid}")
         task_model[task] = standby_model
+        self._standby_started_for.add(qid)
         return task
 
     async def _run_individual_question(self, question: MetaculusQuestion) -> ForecastReport:
@@ -809,32 +889,7 @@ class TemplateForecaster(CompactLoggingForecastBot):
         if errors:
             logger.warning(f"Encountered errors while predicting: {errors}")
 
-        # Min-forecasters guard: raising skips this question alone; the counter reddens CI at the end of the run.
-        n_valid = len(valid_predictions)
-        if n_valid < self.min_forecasters_to_publish:
-            self._questions_failed_to_publish += 1
-            msg = (
-                f"Only {n_valid}/{len(self._forecaster_llms)} forecasters succeeded for Q {qid_for_log} "
-                f"(need >= {self.min_forecasters_to_publish}); skipping publication."
-            )
-            logger.error(msg)
-            if exception_group is not None:
-                self._reraise_exception_with_prepended_message(exception_group, msg)
-            raise RuntimeError(msg)
-
-        # Accumulated, not assigned, so several research reports still match the per-model bullet count.
-        self._contributing_forecasters[qid_for_log] += n_valid
-
-        # Read off each prediction's Model: prefix, not the roster, so a degraded run is never relabelled as full.
-        survivor_names = [extract_model_display_name_from_reasoning(pred.reasoning) for pred in valid_predictions]
-        survivor_models = sorted(filter(None, survivor_names))
-        logger.info(
-            "FORECASTERS_SURVIVED: question=%s survived=%d/%d models=%s",
-            qid_for_log,
-            n_valid,
-            len(self._forecaster_llms),
-            ",".join(survivor_models) if survivor_models else "unknown",
-        )
+        survivor_names = self._publish_guard_and_survivors(qid_for_log, valid_predictions, exception_group)
 
         # Binary members are floats by runner dispatch, so the cast is exact; an isinstance filter could drop one silently.
         if isinstance(question, BinaryQuestion):

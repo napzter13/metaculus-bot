@@ -130,6 +130,19 @@ def _stacking_budget_required_s(pipeline: AggregationPipeline) -> float:
     return float(required)
 
 
+def stacking_budget_floor_s(pipeline: AggregationPipeline, time_budget: QuestionTimeBudget) -> float:
+    """The remaining budget below which ``_skip_stacking_for_budget`` skips the stacker.
+
+    ``WALL_CLOCK_STACKING_MIN_BUDGET``, plus the stacking path's own worst case on a close-limited budget
+    under a stacking strategy. The free standby forecaster starts only with this floor left beyond its own
+    deadline (forecaster._start_standby), so it never causes a stacker skip the roster alone would not have.
+    """
+    floor = float(WALL_CLOCK_STACKING_MIN_BUDGET)
+    if pipeline.strategy in _STACKING_STRATEGIES and time_budget.close_limited:
+        floor += _stacking_budget_required_s(pipeline)
+    return floor
+
+
 def _skip_stacking_for_budget(
     pipeline: AggregationPipeline,
     question: MetaculusQuestion,
@@ -156,9 +169,7 @@ def _skip_stacking_for_budget(
     if pipeline.strategy not in _STACKING_STRATEGIES:
         return False
     remaining = time_budget.remaining_s()
-    floor = WALL_CLOCK_STACKING_MIN_BUDGET
-    if time_budget.close_limited:
-        floor += _stacking_budget_required_s(pipeline)
+    floor = stacking_budget_floor_s(pipeline, time_budget)
     if remaining >= floor:
         return False
 

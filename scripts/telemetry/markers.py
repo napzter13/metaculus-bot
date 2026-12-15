@@ -422,7 +422,7 @@ MARKER_SPECS: list[MarkerSpec] = [
         # Why: on stdout, unlike its twin FORECASTERS_USED. Receipt: docs/telemetry_markers.md "FORECASTERS_SURVIVED".
         re.compile(
             r"FORECASTERS_SURVIVED:\s*question=(?P<question>\S+)\s+survived=(?P<survived>\d+)/(?P<configured>\d+)"
-            r"\s+models=(?P<models>\S+)"
+            r"\s+models=(?P<models>\S+)(?:\s+standby=(?P<standby>\d+))?"
         ),
         qid_kind=QID_KIND_QUESTION_ID,  # forecaster.py emits question.id_of_question
     ),
@@ -560,6 +560,7 @@ MARKER_SPECS: list[MarkerSpec] = [
             r"WALLCLOCK_ABORT:\s*qid=(?P<question>\S+)\s+elapsed=(?P<elapsed_s>[\d.]+)s"
             r"\s+forecasters_completed=(?P<forecasters_completed>\d+)/(?P<forecasters_configured>\d+)"
             r"\s+cancelled=(?P<cancelled>\d+)\s+remaining_budget=(?P<remaining_budget_s>-?[\d.]+)s"
+            r"(?:\s+standby=(?P<standby>completed|cancelled))?"
         ),
         qid_kind=QID_KIND_QUESTION_ID,  # forecaster.py emits question.id_of_question
     ),

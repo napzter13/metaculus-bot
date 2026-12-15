@@ -2829,6 +2829,23 @@ class TestTimeBudgetLoudMarkers:
             assert rec["qid"] == 45085
             assert rec["gap_fill_pass"] == gap_fill_pass
 
+    @pytest.mark.parametrize("standby", ["completed", "cancelled"])
+    def test_wallclock_abort_reports_a_started_standby_apart(self, standby: str):
+        line = (
+            "2026-12-15 12:19:00,000 - metaculus_bot.forecaster - WARNING - WALLCLOCK_ABORT: qid=47338 "
+            f"elapsed=900.0s forecasters_completed=3/3 cancelled=0 remaining_budget=-0.1s standby={standby}"
+        )
+        rec = _parse_one(line)
+        assert (rec["forecasters_completed"], rec["forecasters_configured"], rec["standby"]) == (3, 3, standby)
+
+    def test_forecasters_survived_reports_the_standby_apart(self):
+        line = (
+            "2026-12-15 12:19:00,000 - metaculus_bot.forecaster - INFO - FORECASTERS_SURVIVED: question=47338 "
+            "survived=2/3 models=muse-ember-1.1:free,nemotron-3.5-lightning:free,nemotron-3.5-super-vl:free standby=1"
+        )
+        rec = _parse_one(line)
+        assert (rec["survived"], rec["configured"], rec["standby"]) == (2, 3, 1)
+
     def test_wallclock_abort_roundtrip(self):
         """forecaster.py's shape: two of three forecasters still running; remaining_budget negative once overrun."""
         line = (

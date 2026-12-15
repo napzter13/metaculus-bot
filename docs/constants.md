@@ -230,7 +230,9 @@ every plain free support role (one slug today, checked once as `support`), and
 "support_model_route"). A swap is kept per role: glm-5.3 is both a forecaster fallback and the structured
 support model, and each role heals from its own list. The standby forecaster
 (`FREE_TIER_STANDBY_FORECASTER_MODEL`) is checked as its own role, `forecaster_standby`, with no fallbacks:
-delisted, it logs a swap to `none` and the run goes without a standby. Each swap logs the alertable
+delisted, it logs a swap to `none` and the run goes without a standby; that swap alone leaves the Kira status
+green (`kira_scheduler/store.py` `_NON_ROSTER_SWAP_ROLES`), because the three slots are untouched. Each swap
+logs the alertable
 `FREE_ROSTER_SWAP` marker, which keeps the Kira status AMBER until the roster in code is fixed; with no
 listed fallback left the slot stays as configured and the marker says `replacement=none`. The run's
 forecasters, parser, summarizer and crux analyzer are rebuilt after the check
@@ -1585,14 +1587,42 @@ lost a slot. The run timeout is not at risk either way: the longest run is 697 s
 (70 min), and every budget is 3510 s on questions that close hours out.
 
 How it runs (`forecaster._wait_for_roster`): once per question, at the first slot that ends in an exception
-(its soft deadline included), if the question still has `FREE_TIER_STANDBY_SOFT_DEADLINE_S` (300 s) plus
-`WALL_CLOCK_STACKING_MIN_BUDGET` left; under its own 300 s soft deadline; then inside the same question wall
-as every slot, so it can never push a question past its close. A drop that leaves too little time logs
+(its soft deadline included), if the question still has `FREE_TIER_STANDBY_SOFT_DEADLINE_S` (300 s) plus the
+stacking floor left (`stacking_route.stacking_budget_floor_s`, the floor `_skip_stacking_for_budget` applies:
+`WALL_CLOCK_STACKING_MIN_BUDGET`, plus the stacking path's own worst case on a close-limited budget under a
+stacking strategy), so a standby that runs its whole deadline never causes a stacker skip the three slots
+alone would not have; under its own 300 s soft deadline; then inside the same question wall as every slot, so
+it can never push a question past its close. A drop that leaves too little time logs
 `FORECASTER_STANDBY ... action=skipped reason=budget`. Two drops still start one standby. It is built exactly
-as a slot (`llm_configs.build_standby_forecaster_llm`, after the run-start check), counts as a live forecaster
-slug so no support role runs on it (it left `FREE_TIER_SUPPORT_MODEL_FALLBACKS` for that reason), and has no
-fallback: delisted at run start (a `forecaster_standby` swap to `none`), or already running as a healed slot
-(lightning is the slots' first fallback), there is simply no standby that run. A paid roster has none.
+as a slot (`llm_configs.build_standby_forecaster_llm`, after the run-start check) and has no fallback:
+delisted at run start (a `forecaster_standby` swap to `none`, which leaves the Kira status green), or already
+running as a healed slot (lightning is the slots' first fallback), there is simply no standby that run. A paid
+roster has none. It never masks slot health: `FORECASTERS_SURVIVED`, the unpublished question's "Only k/n
+forecasters succeeded" ERROR and `WALLCLOCK_ABORT` count the three configured slots and report a started
+standby apart (`standby=`), so the scheduler's survival streak still sees a slot that keeps dropping. Its
+answer still counts toward `MIN_FORECASTERS_TO_PUBLISH`.
+
+**It shares lightning with the plain support stand-in (queue 6, 2026-12-15).** Queue 5 had taken lightning out
+of `FREE_TIER_SUPPORT_MODEL_FALLBACKS` to spare it for the standby, which moved the support 429 retries onto
+gemma-4-26b (429 on 5 of 6 probed parses, and the loser of the parser bake-off). The live logs of the 24 h
+after ac4b9c6 went live (2026-12-14 14:53:31 UTC, 123 runs to 2026-12-15 15:23) decided it back. Every one of
+the 101 `FREE_SUPPORT_RETRY` lines was gemma-4-31b to lightning, with no 429 naming lightning anywhere. A
+stand-in call that fails shows either as an `LLM_RETRY[<role>]` line naming the slug (a fast failure) or as the
+role's "LLM call failed" WARNING whose traceback runs through `FreeSupportLlm`'s alternate (the role's wall):
+
+| Role | Stand-in calls | Answered | Failed fast | Failed at the role's wall |
+|---|---|---|---|---|
+| `financial_classifier` | 32 | 32 | 0 | 0 |
+| `market_query_author` | 32 | 0 | 0 | 32 (`MARKET_QUERY_AUTHOR_WALL_TIMEOUT`, 20 s) |
+| `market_ranker` | 32 | 2 | 0 | 30 (`MARKET_RANKER_WALL_TIMEOUT`, 60 s) |
+| `parser` | 5 | 5 | 0 | 0 |
+
+The classifier finished all 32 (`financial_data: empty` 29, `ok` 3, no classifier error), and each parser
+retry was followed by the question's discrete vote. The author and ranker misses are lightning
+being too slow for those walls, not refusing: the 429 came back fast, and from the retry line to the failure
+lightning ran a median 19.8 s of the author's 20 and 59.7 s of the ranker's 60. For those two roles the retry
+rescues almost nothing (2 of 64), and whether a faster stand-in would do better is untested. So lightning stays first, and the standby shares it: one standby call per question
+that lost a slot (6 drops in the same 24 h) on a model that took 101 calls without a single 429.
 
 ### MIN_FORECASTERS_TO_PUBLISH
 
