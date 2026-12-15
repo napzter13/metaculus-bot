@@ -261,9 +261,11 @@ drops only the effort knobs. The substitute is a plain `GeneralLlm` subclass (`F
 personal key, because a Google-served `:free` slug on the donated key answers 404. It was added
 2026-09-28 for the napzter13 fork.
 
-No support or schema role ever runs on a slug a live free forecaster runs on (`FREE_TIER_FORECASTER_MODELS`
-after the run-start swaps, and the standby `FREE_TIER_STANDBY_FORECASTER_MODEL` when there is one): a helper call there spends the per-model upstream rate limit the forecasters
-need (review of 5438c41). `fallback_openrouter.build_free_support_llm` enforces it at build time: a kind
+No support or schema role ever runs on a slug one of the three free forecaster slots runs on
+(`FREE_TIER_FORECASTER_MODELS` after the run-start swaps): a helper call there spends the per-model upstream
+rate limit the forecasters need (review of 5438c41). The standby's slug is not covered: lightning is both the
+standby and the plain roles' 429 stand-in, on the headroom the live logs show
+("FREE_TIER_STANDBY_FORECASTER_MODEL"). `fallback_openrouter.build_free_support_llm` enforces it at build time: a kind
 whose slug a forecaster holds takes the next listed fallback that no forecaster holds, its 429 stand-in
 is chosen the same way, and with nothing left the role gets an `UnavailableFreeSupportLlm` that fails at
 once (`FREE_SUPPORT_SKIPPED`, a `NoFreeSupportModelError`, a `NotFoundError` like the old 404) into the
@@ -1621,8 +1623,30 @@ The classifier finished all 32 (`financial_data: empty` 29, `ok` 3, no classifie
 retry was followed by the question's discrete vote. The author and ranker misses are lightning
 being too slow for those walls, not refusing: the 429 came back fast, and from the retry line to the failure
 lightning ran a median 19.8 s of the author's 20 and 59.7 s of the ranker's 60. For those two roles the retry
-rescues almost nothing (2 of 64), and whether a faster stand-in would do better is untested. So lightning stays first, and the standby shares it: one standby call per question
-that lost a slot (6 drops in the same 24 h) on a model that took 101 calls without a single 429.
+rescues almost nothing (2 of 64). So lightning stays first, and the standby shares it: one standby call per
+question that lost a slot (6 drops in the same 24 h) on a model that took 101 calls without a single 429.
+
+**The market author and ranker were left as they are (queue 7, 2026-12-15).** In the 32 questions forecast
+since the retry went live, 32 lost the author's queries and 30 lost the ranking. A lost ranking does not
+lose the block: the forecaster sees the first 8 pool rows under `[ranking unavailable]`, all Kalshi on all 30,
+out of pools of 268 to 304. The author's queries only widen the pool, so without a ranking they change nothing
+the forecaster reads. What was tried, with free calls on real prompts from inside kira-earn:
+
+- **Waiting and retrying gemma-4-31b.** No: every first call by either role in the retained logs since
+  2026-12-01 got a 429 (115 of 115 author, 117 of 117 ranker, the ranker about 42 s after the author), and so
+  did 15 of 15 probe calls at 0, 3, 10, 20 and 40 s on three questions. gemma-4-26b answered 429 on 6 of 6.
+- **lightning as it is.** Three ranker prompts each ran past 200 s; the author took 80 to 186 s. No sane wall fits.
+- **lightning with reasoning off.** 1 to 6 s, but the ranking is worse than none: three of six calls graded
+  unrelated markets `same_quantity_same_date` ("Nir Barkat out of Likud?" for Ukrainian combat clashes), the
+  tier that tells the forecaster to anchor on the price. The other three returned `[]`. The author's output
+  was usable on 6 of 6, which is worth having only once a ranking works.
+- **lightning with a 1500-token reasoning budget.** The best of them, and not good enough: 6 of 10 calls gave a
+  readable ranking inside the 60 s wall, 3 ran past 120 s (all in parallel batches, as live questions run) and
+  one was prose. One of the 6 gave the top tier to a market on a different game and date.
+- **nemotron-3-nano-omni.** Past 120 s on two of three prompts with reasoning, and as wrong as lightning without.
+
+A fail-open says it is unranked; a wrong top tier does not. Revisit with a ranker bake-off if a faster free
+model that is no forecaster slot appears.
 
 ### MIN_FORECASTERS_TO_PUBLISH
 

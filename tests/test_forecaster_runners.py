@@ -608,11 +608,11 @@ class TestRunNumericForecast:
         assert discrete_vote is True
         assert mock_parse_structured.await_count == 1
 
-    @pytest.mark.asyncio
-    async def test_discrete_vote_none_when_parse_fails(self, numeric_question, forecaster_llm, parser_llm) -> None:
-        """When OUTCOME_TYPE parsing fails, discrete_vote is None."""
-        mock_parse_structured = AsyncMock(side_effect=ValidationError.from_exception_data(title="test", line_errors=[]))
-
+    @staticmethod
+    @contextmanager
+    def _vote_parser_raising(error: Exception, forecaster_llm) -> Iterator[None]:
+        """The slot's own forecast is healthy; only the OUTCOME_TYPE parser call raises."""
+        mock_parse_structured = AsyncMock(side_effect=error)
         with (
             patch("metaculus_bot.forecaster_runners.numeric_prompt", return_value="prompt"),
             patch("metaculus_bot.forecaster_runners.bound_messages", return_value=("upper msg", "lower msg")),
@@ -632,9 +632,39 @@ class TestRunNumericForecast:
             patch("metaculus_bot.forecaster_runners.detect_unit_mismatch", return_value=(False, "")),
             patch("metaculus_bot.forecaster_runners.log_final_prediction"),
         ):
-            _, discrete_vote = await run_numeric_forecast(numeric_question, "research", forecaster_llm, parser_llm)
+            yield
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "error",
+        [
+            pytest.param(ValidationError.from_exception_data(title="test", line_errors=[]), id="unparseable"),
+            pytest.param(
+                litellm_exc.RateLimitError("rate-limited upstream", llm_provider="openrouter", model="m:free"), id="429"
+            ),
+            pytest.param(litellm_exc.Timeout("slow", llm_provider="openrouter", model="m:free"), id="litellm-timeout"),
+            pytest.param(TimeoutError(), id="wall"),
+            pytest.param(RuntimeError("empty answer"), id="runtime"),
+        ],
+    )
+    async def test_a_failed_vote_parse_costs_the_vote_not_the_slot(
+        self, error: Exception, numeric_question, forecaster_llm, parser_llm, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Unparseable text or a parser transport failure: no vote, the same path, and the forecast stands."""
+        caplog.set_level(logging.INFO, logger="metaculus_bot.forecaster_runners")
+        with self._vote_parser_raising(error, forecaster_llm):
+            prediction, discrete_vote = await run_numeric_forecast(
+                numeric_question, "research", forecaster_llm, parser_llm
+            )
 
         assert discrete_vote is None
+        assert prediction.reasoning == "reasoning"
+        assert any(r.getMessage().endswith("vote=PARSE_FAILED") for r in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_a_bug_in_the_vote_parse_still_surfaces(self, numeric_question, forecaster_llm, parser_llm) -> None:
+        with self._vote_parser_raising(TypeError("a bug"), forecaster_llm), pytest.raises(TypeError, match="a bug"):
+            await run_numeric_forecast(numeric_question, "research", forecaster_llm, parser_llm)
 
 
 _MANTIC_URL = f"{MANTIC_SITE_URL}/questions/5001/"

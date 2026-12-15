@@ -1227,10 +1227,12 @@ constrained parse to the plain one). Expected only after a forecaster swap onto 
 from `forecaster.TemplateForecaster._start_standby`, at most once per question: the first time a free-tier
 roster slot ends in an exception (its soft deadline included), the standby forecaster
 (docs/constants.md "FREE_TIER_STANDBY_FORECASTER_MODEL") is started (INFO, `reason=drop`), or skipped
-(WARNING, `reason=budget`) when the question has less than `FREE_TIER_STANDBY_SOFT_DEADLINE_S` plus
-`WALL_CLOCK_STACKING_MIN_BUDGET` left. The dropped slot still counts in `FORECASTER_DROPS`; the standby's own
-answer is a `MEMBER_FORECAST` and is named in `FORECASTERS_SURVIVED`, whose `survived` then counts it (so a
-topped-up question reads 3/3 against a roster of three). Its own failure is a drop like a slot's.
+(WARNING, `reason=budget`) when the question has less than `FREE_TIER_STANDBY_SOFT_DEADLINE_S` plus the
+stacker's own floor left (`stacking_route.stacking_budget_floor_s`: `WALL_CLOCK_STACKING_MIN_BUDGET`, plus the
+stacking path's worst case on a close-limited budget under a stacking strategy). The dropped slot still counts
+in `FORECASTER_DROPS`; the standby's own answer is a `MEMBER_FORECAST` and is named in `FORECASTERS_SURVIVED`,
+whose `survived` does not count it: a question topped up after one drop reads `survived=2/3 ... standby=1`.
+Its own failure is a drop like a slot's.
 
 ### RESEARCH_PRIMARY
 

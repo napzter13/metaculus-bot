@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Sequence
 
+import openai
 from forecasting_tools import (
     BinaryQuestion,
     GeneralLlm,
@@ -480,7 +481,7 @@ async def _resolve_discrete_vote(
 
     C3: read outcome_type from the structured JSON block first (saves a parser LLM call).
     Fall back to the OutcomeTypeResult parser call when the block is missing or doesn't
-    declare outcome_type.
+    declare outcome_type. A parser call that fails, in transport or in validation, is no vote.
     """
     discrete_vote: bool | None = None
     block = parse_structured_block(reasoning, "numeric")
@@ -499,7 +500,10 @@ async def _resolve_discrete_vote(
                 ),
             )
             discrete_vote = outcome_result.is_discrete_integer
-        except (ValidationError, ValueError) as e:
+        # The vote is optional, the forecast is not: a parser transport failure (a free-tier 429 above all; litellm's
+        # exceptions subclass openai.APIError) costs the vote, as unparseable text does, never the slot. Not
+        # `Exception`: a TypeError here is a bug, and must still surface.
+        except (ValidationError, ValueError, TimeoutError, RuntimeError, openai.APIError) as e:
             logger.warning("Failed to parse OUTCOME_TYPE for Q %s | model=%s: %s", qid, forecaster_llm.model, e)
 
     if qid is not None:

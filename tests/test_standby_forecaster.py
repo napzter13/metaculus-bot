@@ -267,6 +267,24 @@ class TestSlotHealthStaysVisible:
         assert 47338 not in bot._standby_started_for
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("dead", "minimum", "survived"),
+        [pytest.param(_SLOTS, 1, "0/3", id="standby-alone"), pytest.param(_SLOTS[:2], 2, "1/3", id="one-slot-and-it")],
+    )
+    async def test_the_standbys_answer_counts_toward_publishing(
+        self, dead: Any, minimum: int, survived: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The lines count slots, the publish guard counts forecasts: a standby that reaches the minimum publishes."""
+        caplog.set_level(logging.INFO, logger="metaculus_bot.forecaster")
+        bot = _bot()
+        bot.min_forecasters_to_publish = minimum
+        published = await _fan_out(bot, _Roster(dict.fromkeys(dead, "raise")))
+        assert published == sorted([*(slot for slot in _SLOTS if slot not in dead), _STANDBY])
+        (line,) = _survivor_lines(caplog)
+        assert f" survived={survived} " in line
+        assert line.endswith(" standby=1")
+
+    @pytest.mark.asyncio
     async def test_a_stale_start_mark_from_an_earlier_attempt_is_cleared(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
