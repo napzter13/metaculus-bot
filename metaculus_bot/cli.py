@@ -435,7 +435,9 @@ def _run_llms() -> dict[str, Any]:
         "parser": PARSER_LLM,
         "researcher": RESEARCHER_LLM,
     }
-    if any(swap.replacement for swap in check_free_roster(free_roster_roles())):
+    # On any swap record, one with no replacement too: a delisted slug may also be another role's 429 stand-in, which
+    # the import-time singletons picked before the list was read.
+    if check_free_roster(free_roster_roles()):
         llms.update(build_free_tier_run_llms())
     # Always after the check, swap or not: it decides whether the standby is listed and free of the slots.
     if (standby := build_standby_forecaster_llm()) is not None:

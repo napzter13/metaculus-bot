@@ -116,6 +116,42 @@ Queue 5 also took it out of the support fallbacks; queue 6 (2026-12-15) put it b
 (0 429s in its 101 support stand-in calls over the first 24 h of ac4b9c6; docs/constants.md
 "FREE_TIER_STANDBY_FORECASTER_MODEL"), so the standby and the support stand-in share it. A config-era boundary.
 
+### 2026-12-16: muse-ember-1.1:free withdrawn, lightning takes the slot (queue 8)
+
+`meta/muse-ember-1.1:free` left the public model list at about 08:08 UTC. The run-start check healed the slot onto
+`nemotron-3.5-lightning:free` from the next run on, so no question lost its third forecaster to it, but there
+was no standby left. Every other free model on the list was probed the same day with free calls from inside
+kira-earn: each built as a roster slot and run through the production runner on saved live prompts and research,
+300 s wall, only while no live run was active.
+
+| Model (`:free`) | Landed / tried | Wall | Extraction | Note |
+|---|---|---|---|---|
+| `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning` | 10 / 10 | median 195 s, max 276 s | 9 block, 1 repair | **fallback 1 and the standby** |
+| `recursive/flint-v1.1` | 0 / 10 | 300 s each | none | also 0 / 2 at `effort: low`; refuses reasoning off (400) |
+| `z-ai/glm-5.3` | 0 / 3 | 44 s | none | 429 on every request; stays the last fallback |
+| `google/gemma-4-31b-it` | 0 / 3 | 42 s | none | 429 on every request |
+| `google/gemma-4-26b-a4b-it` | 0 / 3 | 42 s | none | 429 on every request |
+| `liquid/lfm-3-1.7b` | 0 / 2 | 43 and 50 s | none | null content |
+| `scaledown/toolcall`, `toolcall-fast` | 0 / 2 each | under 1 s | none | 400: answers only with tool calls |
+
+No model from another vendor landed 8 of 10 inside 300 s, so lightning keeps the third slot and **all three free
+forecasters are NVIDIA**: one provider outage or one NVIDIA policy change can take all of them at once. nano-omni
+is the first slot fallback and the standby ("FREE_TIER_STANDBY_FORECASTER_MODEL"); glm-5.3 stays the last
+fallback, only because a 429 fails fast and the limit may lift.
+
+nano-omni against the live members' answers on the same ten questions: inside their range, or within two points
+of it, on five. Near it on two: BTC on 25 December, median 42500 against 43000 to 46000; the Parana at Santa Fe,
+5.7 m against 5.46 to 5.52. Clearly outside on three: Linux Mint 27 by 25 December 0.62 against 0.40 to 0.45;
+the Christmas Day box office, Jumanji 0.30 against 0.45 and 0.56, so a different favourite; and an Anthropic
+changelog entry on 24 or 25 December 0.08 against 0.28 to 0.50, where it multiplied a very low daily rate out of
+last year's holiday silence. Nothing was malformed or off by a unit, so it is usable as a standby; ten unresolved
+questions say nothing about its skill.
+
+The paid `meta/muse-ember-1.1` (not configured, no call made) lists $0.07 per million prompt tokens and $0.35 per
+million completion tokens. The bot's 49 muse-ember forecasts had prompts of about 8,100 tokens (rebuilt, counted
+with another model's tokenizer) and visible answers of about 2,450, so roughly $0.0014 a forecast before any
+hidden reasoning tokens, which the logs do not record. A config-era boundary.
+
 ## Support models
 
 A support model sits in one of two places, and the boundary is who builds the client. `llm_configs.py` holds the module-level `GeneralLlm` objects and config dicts, meaning every role the forecaster pipeline constructs once at import time; those are the four bullets below. `constants.py` holds a bare model-id string for each support role whose consuming module builds its own client at call time, kept beside that role's env-var name, timeout and price note; those are the list after them. The strings cannot be moved into `llm_configs.py`. `constants.py` is a foundation leaf under the pyproject import-linter contract, importing `llm_configs.py` from it is a genuine circular import through `fallback_openrouter.py`, and `llm_configs.py` reads no environment variables, which several of these roles need. `tests/test_model_name_locations.py` pins the full set of files allowed to hold a model-id literal, so neither list can quietly grow a third home.

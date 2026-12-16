@@ -503,11 +503,20 @@ class FreeSupportLlm(GeneralLlm):
     booked to the model that answered, on the personal key, as before. Free only: both slugs are ``:free``.
     """
 
-    def __init__(self, *, model: str, role: str, alternate: str | None, **kwargs: Any) -> None:
+    def __init__(
+        self, *, model: str, role: str, alternate: str | None, alternate_shares_slot: bool = False, **kwargs: Any
+    ) -> None:
         super().__init__(model=model, metadata=llm_call_metadata(role, plain_llm_key_alias(model)), **kwargs)
         self._role = role
+        # On a live forecaster's slug the stand-in gets one try per invoke, so a 429 storm cannot pile this role's own
+        # retries onto the slot: one plain parse (three outer tries) sends it 3 requests at most, not 9.
+        tries = {"allowed_tries": 1} if alternate_shares_slot else {}
         self._alternate_llm: GeneralLlm | None = (
-            GeneralLlm(model=alternate, metadata=llm_call_metadata(role, plain_llm_key_alias(alternate)), **kwargs)
+            GeneralLlm(
+                model=alternate,
+                metadata=llm_call_metadata(role, plain_llm_key_alias(alternate)),
+                **{**kwargs, **tries},
+            )
             if alternate is not None
             else None
         )
@@ -619,7 +628,9 @@ def build_free_support_llm(role: str, *, structured: bool, **kwargs: Any) -> Gen
         return UnavailableFreeSupportLlm(model=configured, role=role, **kwargs)
     stand_in_avoid = taken - FREE_SUPPORT_STAND_IN_MAY_SHARE_A_SLOT.get(role, frozenset())
     alternate = next_listed_free(model, fallbacks, avoid=stand_in_avoid)
-    return FreeSupportLlm(model=model, role=role, alternate=alternate, **kwargs)
+    return FreeSupportLlm(
+        model=model, role=role, alternate=alternate, alternate_shares_slot=alternate in taken, **kwargs
+    )
 
 
 def _build_free_support_llm(role: str, **kwargs: Any) -> GeneralLlm:

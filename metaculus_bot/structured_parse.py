@@ -58,6 +58,12 @@ def parse_deadline(deadline: float) -> Iterator[None]:
         _PARSE_DEADLINE.reset(token)
 
 
+def seconds_to_parse_deadline() -> float | None:
+    """Time left before this forecaster's deadline (``parse_deadline``); None outside a forecaster."""
+    deadline = _PARSE_DEADLINE.get()
+    return None if deadline is None else deadline - time.monotonic()
+
+
 def retry_backoff_ceiling_s(allowed_tries: int) -> float:
     """The longest one ``GeneralLlm.invoke`` can sleep between its ``allowed_tries`` tries (forecasting-tools)."""
     return sum(

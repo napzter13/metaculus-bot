@@ -111,13 +111,19 @@ instead of losing the forecaster to the deadline. It matters since the free rout
 real model (2026-12-14), where before it 404'd at once (review of 5438c41). Outside a forecaster (the
 stacker, tests) the call keeps its 90 s.
 
+The discrete-vote parse (a numeric forecast whose block names no `outcome_type`) runs last, after the
+distribution is built, and gives up `DISCRETE_VOTE_DEADLINE_MARGIN_S` (10 s) before the same deadline (review of
+082d9ed). It used to run first, so a slow parser could spend the time the extraction needed. A vote that fails in
+transport, on null content or on malformed choices costs the vote only.
+
 The reserve (`structured_parse.plain_parse_reserve_s`, review of ac4b9c6) is computed from the parser the
 call is given, not set by hand: forecasting-tools' `structure_output` tries `FT_STRUCTURE_OUTPUT_TRIES` (3)
 times, 1 s apart; each try is one parser invoke of `allowed_tries` (3) tries with ft's backoff, at most
 10 + 20 s; a free parser hands a 429 to its stand-in, which runs the same ladder again; every failed try costs
 about a second (`STRUCTURED_PARSE_FAILED_TRY_S`); then one successful call (`STRUCTURED_PARSE_PLAIN_CALL_S`,
 45 s). For the free parser that is 3 x 2 x 33 + 2 + 45 = 245 s; for the paid parser, with no stand-in,
-3 x 33 + 2 + 45 = 146 s. Tests pin the mirrored backoff and try counts against ft's own retry code.
+3 x 33 + 2 + 45 = 146 s. The parser's stand-in is lightning, a forecaster slot since
+2026-12-16, so it gets one try and not three: the 245 s is then an over-estimate, on the safe side. Tests pin the mirrored backoff and try counts against ft's own retry code.
 
 Live evidence, 2026-12-14 (free calls in kira-earn, the bot's code, real forecaster rationales from that
 day's runs): gemma-4-31b and its stand-in gemma-4-26b both answered 429 "rate-limited upstream" on five of

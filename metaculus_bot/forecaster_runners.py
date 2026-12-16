@@ -15,10 +15,12 @@ probability per labelled bin, and its distribution is built straight from that d
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Sequence
 
 import openai
+import typeguard
 from forecasting_tools import (
     BinaryQuestion,
     GeneralLlm,
@@ -37,6 +39,7 @@ from pydantic import ValidationError
 from metaculus_bot.constants import (
     BINARY_PROB_MAX,
     BINARY_PROB_MIN,
+    DISCRETE_VOTE_DEADLINE_MARGIN_S,
     FORECASTER_SOFT_DEADLINE,
     PMF_ABOVE_RANGE_KEY,
     PMF_BELOW_RANGE_KEY,
@@ -62,7 +65,7 @@ from metaculus_bot.numeric.utils import bound_messages, clamp_and_renormalize_mc
 from metaculus_bot.numeric.validation import detect_unit_mismatch
 from metaculus_bot.prompts import binary_prompt, date_prompt, multiple_choice_prompt, numeric_prompt, pmf_prompt
 from metaculus_bot.structured_output_schema import NumericStructured, parse_structured_block
-from metaculus_bot.structured_parse import parse_structured
+from metaculus_bot.structured_parse import parse_structured, seconds_to_parse_deadline
 from metaculus_bot.value_extraction import extract_binary, extract_date, extract_mc, extract_numeric, extract_pmf
 
 logger = logging.getLogger(__name__)
@@ -355,8 +358,6 @@ async def run_numeric_forecast(
     _log_llm_output(forecaster_llm.model, question.id_of_question, reasoning)
 
     qid = question.id_of_question
-    discrete_vote = await _resolve_discrete_vote(reasoning, parser_llm, forecaster_llm, qid)
-
     parse_notes = build_parse_notes(question)
 
     outcome = await extract_numeric(
@@ -367,6 +368,8 @@ async def run_numeric_forecast(
         model_name=forecaster_llm.model,
     )
     prediction = build_guarded_numeric_distribution(outcome.value, question, model_name=forecaster_llm.model)
+    # Last, and only in the time the slot has left: the vote is optional and must not cost the finished forecast.
+    discrete_vote = await _resolve_discrete_vote(reasoning, parser_llm, forecaster_llm, qid)
     return ReasonedPrediction(prediction_value=prediction, reasoning=reasoning), discrete_vote
 
 
@@ -474,6 +477,23 @@ async def _run_pmf_forecast(
     return ReasonedPrediction(prediction_value=prediction, reasoning=reasoning)
 
 
+_VOTE_PARSE_FAILURES: tuple[type[Exception], ...] = (
+    ValidationError,
+    ValueError,
+    TimeoutError,
+    RuntimeError,
+    openai.APIError,
+    AssertionError,
+    typeguard.TypeCheckError,
+)
+
+
+def _discrete_vote_timeout_s() -> float | None:
+    """What the slot's deadline leaves the vote parse; None outside a forecaster, where nothing bounds it."""
+    left = seconds_to_parse_deadline()
+    return None if left is None else max(0.0, left - DISCRETE_VOTE_DEADLINE_MARGIN_S)
+
+
 async def _resolve_discrete_vote(
     reasoning: str, parser_llm: GeneralLlm, forecaster_llm: GeneralLlm, qid: int | None
 ) -> bool | None:
@@ -489,22 +509,33 @@ async def _resolve_discrete_vote(
         discrete_vote = block.outcome_type == "discrete_integer"
     else:
         try:
-            outcome_result: OutcomeTypeResult = await parse_structured(
-                reasoning,
-                OutcomeTypeResult,
-                parser_llm,
-                prompt_notes=(
-                    "The forecaster classified whether this question's resolution values are discrete "
-                    "integers (OUTCOME_TYPE: DISCRETE) or continuous real numbers (OUTCOME_TYPE: CONTINUOUS). "
-                    "Return is_discrete_integer=true if the forecaster said DISCRETE, false if CONTINUOUS."
+            outcome_result: OutcomeTypeResult = await asyncio.wait_for(
+                parse_structured(
+                    reasoning,
+                    OutcomeTypeResult,
+                    parser_llm,
+                    prompt_notes=(
+                        "The forecaster classified whether this question's resolution values are discrete "
+                        "integers (OUTCOME_TYPE: DISCRETE) or continuous real numbers (OUTCOME_TYPE: CONTINUOUS). "
+                        "Return is_discrete_integer=true if the forecaster said DISCRETE, false if CONTINUOUS."
+                    ),
                 ),
+                timeout=_discrete_vote_timeout_s(),
             )
             discrete_vote = outcome_result.is_discrete_integer
         # The vote is optional, the forecast is not: a parser transport failure (a free-tier 429 above all; litellm's
-        # exceptions subclass openai.APIError) costs the vote, as unparseable text does, never the slot. Not
-        # `Exception`: a TypeError here is a bug, and must still surface.
-        except (ValidationError, ValueError, TimeoutError, RuntimeError, openai.APIError) as e:
-            logger.warning("Failed to parse OUTCOME_TYPE for Q %s | model=%s: %s", qid, forecaster_llm.model, e)
+        # exceptions subclass openai.APIError) costs the vote, as unparseable text does, never the slot. So does a
+        # malformed completion, which forecasting-tools meets with a bare assert (null content) or typeguard (choices).
+        # Not `Exception`: a TypeError here is a bug, and must still surface.
+        except _VOTE_PARSE_FAILURES as e:
+            # The class name too: a TimeoutError carries no message.
+            logger.warning(
+                "Failed to parse OUTCOME_TYPE for Q %s | model=%s: %s: %s",
+                qid,
+                forecaster_llm.model,
+                type(e).__name__,
+                e,
+            )
 
     if qid is not None:
         if discrete_vote is True:

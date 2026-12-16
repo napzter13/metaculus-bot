@@ -25,6 +25,7 @@ from metaculus_bot import free_roster, llm_configs, stacking_route
 from metaculus_bot.aggregation_strategies import AggregationStrategy
 from metaculus_bot.constants import (
     FORECASTER_FREE_TIER_ENABLED_ENV,
+    FORECASTER_SOFT_DEADLINE,
     FREE_ROSTER_MIN_LISTED_IDS,
     FREE_TIER_FORECASTER_MODELS,
     FREE_TIER_STANDBY_FORECASTER_MODEL,
@@ -36,7 +37,12 @@ from metaculus_bot.constants import (
     SUPPORT_MODEL_ROUTE_ENV,
     WALL_CLOCK_STACKING_MIN_BUDGET,
 )
-from metaculus_bot.fallback_openrouter import FreeSupportLlm, build_free_support_llm, live_free_forecaster_slugs
+from metaculus_bot.fallback_openrouter import (
+    FREE_ROUTABLE_SUPPORT_ROLES,
+    FreeSupportLlm,
+    build_free_support_llm,
+    live_free_forecaster_slugs,
+)
 from metaculus_bot.free_roster import check_free_roster
 from metaculus_bot.llm_setup import prepare_llm_config
 from metaculus_bot.time_budget import QuestionTimeBudget
@@ -484,20 +490,25 @@ class TestTheStandbysOwnDeadline:
 
 class TestTheStandbyModel:
     def test_the_chosen_lists(self) -> None:
-        """Queue 6, by the live logs of the 24 h after ac4b9c6: lightning answered every financial-classifier (32/32)
-        and parser (5/5) stand-in call with no 429 in 101, so it stays the plain support stand-in, and shares
-        itself with the standby; gemma-4-26b (429 on 5 of 6 probed parses, lost the parser bake-off) is second."""
-        assert FREE_TIER_STANDBY_FORECASTER_MODEL == "openrouter/nvidia/nemotron-3.5-lightning:free"
+        """Queue 8: lightning took the slot of the withdrawn muse-ember, and nemotron-3-nano-omni, the one other model
+        that landed its probe forecasts (10 of 10, slowest 276 s), is the standby. It runs no support role."""
+        assert FREE_TIER_STANDBY_FORECASTER_MODEL == "openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
         assert FREE_TIER_SUPPORT_MODEL_FALLBACKS == (
-            FREE_TIER_STANDBY_FORECASTER_MODEL,
+            "openrouter/nvidia/nemotron-3.5-lightning:free",
             "openrouter/google/gemma-4-26b-a4b-it:free",
             "openrouter/z-ai/glm-5.3:free",
         )
-        assert FREE_TIER_STANDBY_FORECASTER_MODEL not in FREE_TIER_FORECASTER_MODELS
         assert FREE_TIER_STANDBY_FORECASTER_MODEL not in {
+            *FREE_TIER_FORECASTER_MODELS,
+            FREE_TIER_SUPPORT_MODEL,
+            *FREE_TIER_SUPPORT_MODEL_FALLBACKS,
             FREE_TIER_STRUCTURED_SUPPORT_MODEL,
             *FREE_TIER_STRUCTURED_SUPPORT_MODEL_FALLBACKS,
         }
+
+    def test_the_standby_deadline_clears_its_slowest_probe(self) -> None:
+        assert FREE_TIER_STANDBY_SOFT_DEADLINE_S >= 1.5 * 276
+        assert FREE_TIER_STANDBY_SOFT_DEADLINE_S < FORECASTER_SOFT_DEADLINE
 
     def test_paid_has_no_standby(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(FORECASTER_FREE_TIER_ENABLED_ENV, raising=False)
@@ -511,13 +522,11 @@ class TestTheStandbyModel:
         assert standby.allowed_tries == 1  # a slot's config, not a support role's
         assert live_free_forecaster_slugs() == frozenset(FREE_TIER_FORECASTER_MODELS)
 
-    @pytest.mark.parametrize("role", ["market_ranker", "financial_classifier", "market_query_author"])
-    def test_the_plain_support_stand_in_shares_the_standby(self, free_mode: None, role: str) -> None:
-        llm = build_free_support_llm(role, structured=False)
-        assert isinstance(llm, FreeSupportLlm)
-        assert llm.model == FREE_TIER_SUPPORT_MODEL
-        assert llm.alternate_model == FREE_TIER_STANDBY_FORECASTER_MODEL
-        assert llm_configs._build_parser_llm().alternate_model == FREE_TIER_STANDBY_FORECASTER_MODEL  # type: ignore[attr-defined]
+    def test_no_support_role_calls_the_standbys_model(self, free_mode: None) -> None:
+        roles = sorted(FREE_ROUTABLE_SUPPORT_ROLES)
+        for llm in (llm_configs._build_parser_llm(), *(build_free_support_llm(r, structured=False) for r in roles)):
+            assert isinstance(llm, FreeSupportLlm)
+            assert FREE_TIER_STANDBY_FORECASTER_MODEL not in {llm.model, llm.alternate_model}
 
     @pytest.mark.parametrize(
         ("listed", "expected"),

@@ -19,8 +19,10 @@ machinery (discrete vote, sanitizer, PCHIP build, unit-mismatch guard) is called
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -28,6 +30,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import litellm.exceptions as litellm_exc
 import numpy as np
 import pytest
+import typeguard
 from forecasting_tools import (
     BinaryQuestion,
     GeneralLlm,
@@ -56,6 +59,7 @@ from metaculus_bot.numeric.config import PCHIP_CDF_POINTS
 from metaculus_bot.numeric.date_axis import EpochDateQuestion, as_epoch_question
 from metaculus_bot.numeric.discrete_snap import OutcomeTypeResult
 from metaculus_bot.numeric.pmf_grid import PmfGrid, pmf_grid
+from metaculus_bot.structured_parse import parse_deadline
 from metaculus_bot.value_extraction import ExtractionOutcome, McForecast, PmfForecast
 from tests.pipeline_test_helpers import (
     assert_server_accepts_cdf,
@@ -645,6 +649,8 @@ class TestRunNumericForecast:
             pytest.param(litellm_exc.Timeout("slow", llm_provider="openrouter", model="m:free"), id="litellm-timeout"),
             pytest.param(TimeoutError(), id="wall"),
             pytest.param(RuntimeError("empty answer"), id="runtime"),
+            pytest.param(AssertionError("Answer is not a string"), id="null-content"),
+            pytest.param(typeguard.TypeCheckError("is not an instance of Choices"), id="malformed-choices"),
         ],
     )
     async def test_a_failed_vote_parse_costs_the_vote_not_the_slot(
@@ -660,6 +666,67 @@ class TestRunNumericForecast:
         assert discrete_vote is None
         assert prediction.reasoning == "reasoning"
         assert any(r.getMessage().endswith("vote=PARSE_FAILED") for r in caplog.records)
+        (warning,) = [r.getMessage() for r in caplog.records if "Failed to parse OUTCOME_TYPE" in r.getMessage()]
+        assert f": {type(error).__name__}: " in warning, "a bare TimeoutError has no message of its own"
+
+    @pytest.mark.asyncio
+    async def test_an_assertion_outside_the_vote_parse_still_drops_the_slot(
+        self, numeric_question, forecaster_llm, parser_llm
+    ) -> None:
+        """Only the parser call is forgiven: the extraction's own failure is a lost forecast, not a lost vote."""
+        with (
+            self._vote_parser_raising(RuntimeError("unused"), forecaster_llm),
+            patch(
+                "metaculus_bot.forecaster_runners.extract_numeric",
+                new=AsyncMock(side_effect=AssertionError("extraction")),
+            ),
+            pytest.raises(AssertionError, match="extraction"),
+        ):
+            await run_numeric_forecast(numeric_question, "research", forecaster_llm, parser_llm)
+
+    @pytest.mark.asyncio
+    async def test_a_hung_vote_parse_cannot_cost_the_finished_forecast(
+        self, numeric_question, forecaster_llm, parser_llm, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The vote runs after the forecast is built and gives up inside the slot's deadline, not at it."""
+        monkeypatch.setattr("metaculus_bot.forecaster_runners.DISCRETE_VOTE_DEADLINE_MARGIN_S", 1.5)
+
+        async def hang(*_: object, **__: object) -> None:
+            await asyncio.sleep(30)
+
+        with (
+            self._vote_parser_raising(RuntimeError("unused"), forecaster_llm),
+            patch("metaculus_bot.forecaster_runners.parse_structured", new=hang),
+            parse_deadline(time.monotonic() + 2.0),
+        ):
+            prediction, discrete_vote = await asyncio.wait_for(
+                run_numeric_forecast(numeric_question, "research", forecaster_llm, parser_llm), timeout=2.0
+            )
+        assert discrete_vote is None
+        assert prediction.reasoning == "reasoning"
+
+    @pytest.mark.asyncio
+    async def test_the_vote_is_asked_only_after_the_forecast_is_extracted(
+        self, numeric_question, forecaster_llm, parser_llm
+    ) -> None:
+        order: list[str] = []
+
+        async def extract(*_: object, **__: object) -> ExtractionOutcome:
+            order.append("extract")
+            return ExtractionOutcome(value=_STANDARD_PERCENTILES, rung="block", block_present=True)
+
+        async def vote(*_: object, **__: object) -> OutcomeTypeResult:
+            order.append("vote")
+            return OutcomeTypeResult(is_discrete_integer=True)
+
+        with (
+            self._vote_parser_raising(RuntimeError("unused"), forecaster_llm),
+            patch("metaculus_bot.forecaster_runners.extract_numeric", new=extract),
+            patch("metaculus_bot.forecaster_runners.parse_structured", new=vote),
+        ):
+            _, discrete_vote = await run_numeric_forecast(numeric_question, "research", forecaster_llm, parser_llm)
+        assert order == ["extract", "vote"]
+        assert discrete_vote is True
 
     @pytest.mark.asyncio
     async def test_a_bug_in_the_vote_parse_still_surfaces(self, numeric_question, forecaster_llm, parser_llm) -> None:

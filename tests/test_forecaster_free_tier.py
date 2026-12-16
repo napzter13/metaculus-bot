@@ -58,7 +58,7 @@ def test_the_free_roster_is_these_three_and_never_the_model_openrouter_blocks(
     models = [llm.model for llm in llm_configs._build_forecaster_llms()]
     assert models == [
         "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
-        "openrouter/meta/muse-ember-1.1:free",
+        "openrouter/nvidia/nemotron-3.5-lightning:free",
         "openrouter/nvidia/nemotron-3.5-super-vl:free",
     ]
     assert not any("inkling" in model for model in models)

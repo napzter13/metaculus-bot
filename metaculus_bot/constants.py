@@ -301,22 +301,20 @@ SUPPORT_ROUTE_FREE: str = "free"
 # call on a forecaster's slug spends the per-model rate limit the forecasters need (review of 5438c41).
 FREE_TIER_FORECASTER_MODELS: tuple[str, ...] = (
     "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
-    "openrouter/meta/muse-ember-1.1:free",
+    "openrouter/nvidia/nemotron-3.5-lightning:free",
     "openrouter/nvidia/nemotron-3.5-super-vl:free",
 )
 # The free tier's standby forecaster: started for a question only once one of the three slots has dropped
-# (an error, or FORECASTER_SOFT_DEADLINE), so the median stays a median of three. nemotron-3.5-lightning forecast
-# cleanly in 85 to 162 s in four live probes. It is ALSO the plain support stand-in (FREE_TIER_SUPPORT_MODEL_
-# FALLBACKS[0]): the live logs show the headroom to share it (queue 6: 0 429s in its 101 stand-in calls over the
-# 24 h after ac4b9c6, against at most one standby call per drop, 6 drops that day). No fallback: delisted, or
-# already running as a healed slot, there is simply no standby. Receipt: docs/constants.md
-# "FREE_TIER_STANDBY_FORECASTER_MODEL".
-FREE_TIER_STANDBY_FORECASTER_MODEL: str = "openrouter/nvidia/nemotron-3.5-lightning:free"
-# The standby's own soft deadline, about twice its slowest probe (162 s): it starts after a slot already took up
-# to FORECASTER_SOFT_DEADLINE, so it must not take as long again. It starts only while the question still has
+# (an error, or FORECASTER_SOFT_DEADLINE), so the median stays a median of three. nemotron-3-nano-omni landed 10 of
+# 10 probe forecasts in 77 to 276 s (2026-12-16), after lightning, the standby until then, took the slot of the
+# delisted muse-ember. It runs no support role. It is also the slots' first fallback, so when a slot heals onto it,
+# or it is delisted, there is simply no standby. Receipt: docs/constants.md "FREE_TIER_STANDBY_FORECASTER_MODEL".
+FREE_TIER_STANDBY_FORECASTER_MODEL: str = "openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
+# The standby's own soft deadline, about 1.5 times its slowest probe (276 s): it starts after a slot already took
+# up to FORECASTER_SOFT_DEADLINE, so it must not take as long again. It starts only while the question still has
 # this plus the stacking floor left (stacking_route.stacking_budget_floor_s), so it never causes a stacker skip.
 # Receipt: docs/constants.md "FREE_TIER_STANDBY_FORECASTER_MODEL".
-FREE_TIER_STANDBY_SOFT_DEADLINE_S: int = 300
+FREE_TIER_STANDBY_SOFT_DEADLINE_S: int = 420
 # The repo's own bake-off-winning free extractor; 262k window, 32k output. Receipt: "support_model_route".
 FREE_TIER_SUPPORT_MODEL: str = "openrouter/google/gemma-4-31b-it:free"
 # Ordered stand-ins when the public model list drops FREE_TIER_SUPPORT_MODEL (support roles and the free
@@ -324,19 +322,21 @@ FREE_TIER_SUPPORT_MODEL: str = "openrouter/google/gemma-4-31b-it:free"
 # logs (queue 6, the 24 h after ac4b9c6): its 101 stand-in calls had 0 429s; the financial classifier (32/32)
 # and the parser (5/5) got every answer, but it is too slow for the market query author (0/32 inside its 20 s
 # wall) and ranker (2/32 inside 60 s). gemma-4-26b lost the parser bake-off (nulls) and answered 429 on 5 of 6 probed
-# parses, so it is second. lightning is also the standby forecaster (FREE_TIER_STANDBY_FORECASTER_MODEL).
+# parses, so it is second. lightning is also a forecaster slot (since 2026-12-16), so only the two roles in
+# FREE_SUPPORT_STAND_IN_MAY_SHARE_A_SLOT get it; every other role stands in on gemma-4-26b.
 # Receipt: docs/constants.md "Self-healing free roster".
 FREE_TIER_SUPPORT_MODEL_FALLBACKS: tuple[str, ...] = (
     "openrouter/nvidia/nemotron-3.5-lightning:free",
     "openrouter/google/gemma-4-26b-a4b-it:free",
     "openrouter/z-ai/glm-5.3:free",
 )
-# The one exception to "no support call on a live forecaster slot": these two roles may still take
-# nemotron-3.5-lightning as their 429 STAND-IN while it runs as a forecaster slot (the stand-in only; their own
-# model never moves onto a slot). Both are light calls: on lightning they answered 32 of 32 (classifier) and 5
-# of 5 (parser) with no 429 in 101 stand-in calls. When muse-ember was delisted (2026-12-16 08:08 UTC) and a
-# slot healed onto lightning, the rule moved them to gemma-4-26b, and the first classifier stand-in call there
-# got a 429 at once. Every other role keeps the rule. Receipt: docs/constants.md "support_model_route".
+# The one exception to "no support call on a live forecaster slot": these two roles may take nemotron-3.5-lightning
+# as their 429 STAND-IN while it runs as a forecaster slot (the stand-in only; their own model never moves onto a
+# slot). On lightning they answered 32 of 32 (classifier) and 5 of 5 (parser), with no 429 in its 101 stand-in
+# calls; on gemma-4-26b the first classifier call got a 429 at once (2026-12-16). Load when lightning answers: one
+# request per classifier call or parse. In a 429 storm on lightning itself the stand-in gets one try per invoke
+# (FreeSupportLlm), so a parse sends it 3 at most, and a numeric member can need two parses. Every other role keeps
+# the rule. Receipt: docs/constants.md "support_model_route".
 FREE_SUPPORT_STAND_IN_MAY_SHARE_A_SLOT: dict[str, frozenset[str]] = {
     "parser": frozenset({"openrouter/nvidia/nemotron-3.5-lightning:free"}),
     "financial_classifier": frozenset({"openrouter/nvidia/nemotron-3.5-lightning:free"}),
@@ -347,7 +347,8 @@ FREE_SUPPORT_STAND_IN_MAY_SHARE_A_SLOT: dict[str, frozenset[str]] = {
 # handle the requested parameters" (live 2026-12-14, every PAGE_DIGEST call). They run on the one free
 # model that supports structured outputs and is NOT a forecaster slot (FREE_TIER_FORECASTER_MODELS: a
 # helper call on a forecaster's slug spends the rate limit the forecasters need). Of the five such models
-# on 2026-12-14, muse-ember and nemotron-3.5-super-vl are slots; glm-5.3 (and its alias glm-latest) answered
+# on 2026-12-14, muse-ember (delisted 2026-12-16) and nemotron-3.5-super-vl were slots; glm-5.3 (and its
+# alias glm-latest) answered
 # 429 in under a second on every probe; liquid/lfm-3-1.7b ran into the 30 s wall twice. So glm-5.3, with NO
 # stand-in: when it is limited the role fails soft at once (BM25 digest, the plain parse), as it did on
 # gemma. Receipt: docs/constants.md "support_model_route".
@@ -802,6 +803,9 @@ SEC_EDGAR_MAX_RESPONSE_BYTES: int = 16 * 1024 * 1024
 
 # Caps one stuck forecaster at a loud drop. Receipt: docs/constants.md "FORECASTER_SOFT_DEADLINE".
 FORECASTER_SOFT_DEADLINE: int = 600
+# What the optional discrete-vote parse leaves of the slot's deadline: it runs after the forecast is built, and
+# must give up early enough for that forecast to be returned (forecaster_runners._resolve_discrete_vote).
+DISCRETE_VOTE_DEADLINE_MARGIN_S: float = 10.0
 # The LLM salvage parse (structured_parse.parse_structured) runs inside the forecaster's own deadline, the
 # earlier of FORECASTER_SOFT_DEADLINE and the question's close-aware wall. Its constrained call is capped so
 # the plain parse after it still fits: it gets at most STRUCTURED_PARSE_CONSTRAINED_TIMEOUT_S, never more than

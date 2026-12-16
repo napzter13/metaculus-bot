@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 import pytest
 
-from metaculus_bot import cli, free_roster, llm_configs
+from metaculus_bot import cli, fallback_openrouter, free_roster, llm_configs
 from metaculus_bot.constants import (
     FORECASTER_FREE_TIER_ENABLED_ENV,
     FREE_ROSTER_MIN_LISTED_IDS,
@@ -29,6 +29,7 @@ from tests.cli_test_helpers import _cli_main_test_mode, _forecaster_class
 
 _CONFIGURED = [model for model, _ in llm_configs._FREE_TIER_FORECASTER_SLOTS]
 _FALLBACKS = list(llm_configs._FREE_TIER_FORECASTER_FALLBACKS)
+_LIGHTNING = "openrouter/nvidia/nemotron-3.5-lightning:free"
 _FILLER = frozenset(f"vendor{i}/model-{i}" for i in range(FREE_ROSTER_MIN_LISTED_IDS + 50))
 
 
@@ -77,7 +78,8 @@ def test_a_delisted_slot_reaches_the_bot_as_its_stand_in() -> None:
 
 def test_a_delisted_parser_reaches_the_bot_as_its_stand_in() -> None:
     llms = _run_main(_ids(*_CONFIGURED, *llm_configs.FREE_TIER_SUPPORT_MODEL_FALLBACKS))
-    assert llms["parser"].model == llm_configs.FREE_TIER_SUPPORT_MODEL_FALLBACKS[0]
+    # The second fallback: the first, lightning, is a forecaster slot.
+    assert llms["parser"].model == llm_configs.FREE_TIER_SUPPORT_MODEL_FALLBACKS[1]
     assert [llm.model for llm in llms["forecasters"]] == _CONFIGURED
 
 
@@ -87,6 +89,30 @@ def test_a_fully_listed_roster_runs_the_free_singletons_untouched(free_singleton
     assert [llm.model for llm in llms["forecasters"]] == _CONFIGURED
     assert llms["parser"] is free_singletons["PARSER_LLM"]
     assert llms["parser"].model == FREE_TIER_SUPPORT_MODEL
+
+
+def test_a_swap_with_no_replacement_still_rebuilds_the_run(free_singletons: dict[str, Any]) -> None:
+    """Every listed slug but the standby: its record says replacement=none, and the import-time LLMs, built before
+    the list was read, must still give way to ones built after it."""
+    llms = _run_main(_ids(*_CONFIGURED, FREE_TIER_SUPPORT_MODEL, *llm_configs.FREE_TIER_SUPPORT_MODEL_FALLBACKS))
+    assert free_singletons["PARSER_LLM"].alternate_model == _LIGHTNING
+    assert llms["parser"] is not free_singletons["PARSER_LLM"]
+    assert llms["forecasters"] is not free_singletons["FORECASTER_LLMS"]
+    assert [llm.model for llm in llms["forecasters"]] == _CONFIGURED
+
+
+def test_a_delisted_stand_in_leaves_the_parser(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The review's case: lightning is the standby and the parser's stand-in, no slot, and is delisted alone. The
+    only record is the standby's replacement=none, and the parser must not keep the dead stand-in."""
+    slots = (_CONFIGURED[0], "openrouter/vendor/other-slot:free", _CONFIGURED[2])
+    monkeypatch.setattr(llm_configs, "_FREE_TIER_FORECASTER_SLOTS", [(model, {}) for model in slots])
+    monkeypatch.setattr(fallback_openrouter, "FREE_TIER_FORECASTER_MODELS", slots)
+    monkeypatch.setattr(llm_configs, "FREE_TIER_STANDBY_FORECASTER_MODEL", _LIGHTNING)
+    stale = llm_configs._build_parser_llm()
+    assert stale.alternate_model == _LIGHTNING  # type: ignore[attr-defined]
+    monkeypatch.setattr(cli, "PARSER_LLM", stale)
+    llms = _run_main(_ids(*slots, FREE_TIER_SUPPORT_MODEL, *llm_configs.FREE_TIER_SUPPORT_MODEL_FALLBACKS[1:]))
+    assert llms["parser"].alternate_model == llm_configs.FREE_TIER_SUPPORT_MODEL_FALLBACKS[1]
 
 
 def test_a_listed_standby_reaches_the_bot() -> None:

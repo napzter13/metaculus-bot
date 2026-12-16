@@ -205,19 +205,23 @@ _PAID_FORECASTER_SLOTS: list[tuple[str, dict[str, Any]]] = [
 # the fallback list. Caps: muse-ember 524,288 and super-vl 131,072 completion tokens, both above the 64k
 # in REASONING_MODEL_CONFIG, both accept `reasoning`.
 #
+# 2026-12-16: muse-ember-1.1:free was withdrawn (off the list at about 08:08 UTC) and nemotron-3.5-lightning:free
+# took its slot. Of the other free models only nemotron-3-nano-omni landed its probe forecasts; no model from
+# another vendor did (docs/roster_history.md 2026-12-16).
+#
 # Honest limits, because this is a stopgap and not a roster: none of these free models has been
 # bake-off validated as a forecaster here (nemotron-3.5-super-vl is the successor line of the one that
-# was); free slugs are rate-limited upstream and capped per day by OpenRouter; two of the three are
-# NVIDIA. No effort kwarg on any of them, because none of these efforts has been measured here. A slug
+# was); free slugs are rate-limited upstream and capped per day by OpenRouter; all three are
+# NVIDIA, so one provider outage can take them all. No effort kwarg on any of them, because none of these efforts has been measured here. A slug
 # OpenRouter delists is swapped at run start for the next listed one in _FREE_TIER_FORECASTER_FALLBACKS
 # (free_roster). Turn the flag off the day credits land.
 _FREE_TIER_FORECASTER_SLOTS: list[tuple[str, dict[str, Any]]] = [(model, {}) for model in FREE_TIER_FORECASTER_MODELS]
-# Ordered stand-ins for a slot the public model list no longer carries (free_roster.check_free_roster),
-# in order of the same 2026-12-14 probe: nemotron-3.5-lightning forecast cleanly (97 s, rung=block,
-# 65,536-token cap); glm-5.3 answered 429 upstream twice, so it is last. recursive/flint-v1.1 is NOT here:
-# it ran into the 600 s wall, and a slot that holds the fan-out to its deadline costs every survivor time.
+# Ordered stand-ins for a slot the public model list no longer carries (free_roster.check_free_roster), by the
+# 2026-12-16 probe (docs/roster_history.md): nemotron-3-nano-omni landed 10 of 10 (median 195 s, rung=block on 9);
+# glm-5.3 answered 429 upstream on every try since 2026-12-14, so it is last. recursive/flint-v1.1 is NOT here: it
+# ran into the 300 s wall 10 times of 10, and a slot that holds the fan-out to its deadline costs every survivor time.
 _FREE_TIER_FORECASTER_FALLBACKS: tuple[str, ...] = (
-    "openrouter/nvidia/nemotron-3.5-lightning:free",
+    "openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
     "openrouter/z-ai/glm-5.3:free",
 )
 

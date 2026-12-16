@@ -263,31 +263,39 @@ personal key, because a Google-served `:free` slug on the donated key answers 40
 
 No support or schema role ever runs on a slug one of the three free forecaster slots runs on
 (`FREE_TIER_FORECASTER_MODELS` after the run-start swaps): a helper call there spends the per-model upstream
-rate limit the forecasters need (review of 5438c41). The standby's slug is not covered: lightning is both the
-standby and the plain roles' 429 stand-in, on the headroom the live logs show
-("FREE_TIER_STANDBY_FORECASTER_MODEL").
+rate limit the forecasters need (review of 5438c41). The standby's slug, nemotron-3-nano-omni, is on no
+support list at all ("FREE_TIER_STANDBY_FORECASTER_MODEL").
 
 One exception, `FREE_SUPPORT_STAND_IN_MAY_SHARE_A_SLOT` (queue 8, 2026-12-16): the parser's and the financial
 classifier's 429 stand-in may be lightning even while lightning runs as a forecaster slot. Their own model
 never moves onto a slot, and no other role is exempt. muse-ember-1.1:free was delisted at 08:08 UTC that day
-and the run-start check healed its slot onto lightning, so the rule moved every plain role's stand-in to
-gemma-4-26b. In the one question forecast in the next 20 runs, the classifier's stand-in call there got a 429
-and the classifier was lost; the parser happened not to need its stand-in. On lightning the same two roles had
-answered 32 of 32 (classifier) and 5 of 5 (parser) stand-in calls, with no 429 in its 101 calls. Both are light
-calls, one each per question at most, against a forecaster call per question on the slot. The market author and
-ranker gain nothing from lightning inside their walls (queue 7 above), and the other roles keep the rule. `fallback_openrouter.build_free_support_llm` enforces it at build time: a kind
+and lightning took its slot, so the rule moved every plain role's stand-in to gemma-4-26b. In the one question
+forecast in the next 20 runs, the classifier's stand-in call there got a 429 and the classifier was lost; the
+parser happened not to need its stand-in. On lightning the same two roles had answered 32 of 32 (classifier)
+and 5 of 5 (parser) stand-in calls, with no 429 in its 101 calls.
+
+What the exemption costs the slot: while lightning answers, one request per classifier call and one per parse.
+A numeric member can need two parses (the discrete vote and the salvage rung). In a 429 storm on lightning
+itself a plain parse makes three outer tries (`structure_output`), and each used to send the stand-in three
+requests of its own, so 9 per parse and up to about 27 a question with three members. A stand-in that shares a
+slot now gets one try per invoke (`FreeSupportLlm`), so a parse sends 3 at most. The market author and
+ranker gain nothing from lightning inside their walls (queue 7,
+"FREE_TIER_STANDBY_FORECASTER_MODEL"), and the other roles keep the rule.
+
+`fallback_openrouter.build_free_support_llm` enforces it at build time: a kind
 whose slug a forecaster holds takes the next listed fallback that no forecaster holds, its 429 stand-in
 is chosen the same way, and with nothing left the role gets an `UnavailableFreeSupportLlm` that fails at
 once (`FREE_SUPPORT_SKIPPED`, a `NoFreeSupportModelError`, a `NotFoundError` like the old 404) into the
 role's existing fail-soft path, with no request made. `tests/test_free_roster.py::TestSupportNeverOnAForecasterSlot`
-pins the configured lists disjoint and every built role clear of the live slots after swaps.
+pins lightning as the one slug both lists hold and every built role clear of the live slots after swaps,
+but for the exemption.
 
 A role that sends a `response_format` (the page digest, the parser's constrained path, the gap-fill
 analyzer, each with `provider.require_parameters`) runs on `FREE_TIER_STRUCTURED_SUPPORT_MODEL`
 instead. No gemma endpoint supports structured outputs, so OpenRouter answered every page-digest call
 404 "No endpoints found that can handle the requested parameters" and the digest fell back to BM25 (live
 2026-12-14 11:38 and 12:08). Five free models list `structured_outputs` (2026-12-14); two are forecaster
-slots (muse-ember, nemotron-3.5-super-vl). Of the other three, probed with one free call each from inside
+slots (muse-ember, withdrawn 2026-12-16, and nemotron-3.5-super-vl). Of the other three, probed with one free call each from inside
 kira-earn on the real page-digest prompt, schema and 30 s wall (question 47197's research text),
 `glm-5.3:free` and its alias `~z-ai/glm-latest:free` answered 429 in under a second (three probes) and
 `liquid/lfm-3-1.7b:free` ran into the 30 s wall twice. So the structured model is `z-ai/glm-5.3:free`,
@@ -1579,7 +1587,8 @@ forecaster under its own shorter deadline ("FREE_TIER_STANDBY_FORECASTER_MODEL")
 
 ### FREE_TIER_STANDBY_FORECASTER_MODEL
 
-The free tier's fourth forecaster, `nvidia/nemotron-3.5-lightning:free`, started for a question only when one
+The free tier's fourth forecaster, `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free` since 2026-12-16
+(`nvidia/nemotron-3.5-lightning:free` before that), started for a question only when one
 of the three slots has dropped out of it, so the published median stays a median of three. Queue 5
 (2026-12-14) chose it over a longer soft deadline for free forecasters, on the run logs:
 
@@ -1599,22 +1608,29 @@ lost a slot. The run timeout is not at risk either way: the longest run is 697 s
 (70 min), and every budget is 3510 s on questions that close hours out.
 
 How it runs (`forecaster._wait_for_roster`): once per question, at the first slot that ends in an exception
-(its soft deadline included), if the question still has `FREE_TIER_STANDBY_SOFT_DEADLINE_S` (300 s) plus the
+(its soft deadline included), if the question still has `FREE_TIER_STANDBY_SOFT_DEADLINE_S` (420 s) plus the
 stacking floor left (`stacking_route.stacking_budget_floor_s`, the floor `_skip_stacking_for_budget` applies:
 `WALL_CLOCK_STACKING_MIN_BUDGET`, plus the stacking path's own worst case on a close-limited budget under a
 stacking strategy), so a standby that runs its whole deadline never causes a stacker skip the three slots
-alone would not have; under its own 300 s soft deadline; then inside the same question wall as every slot, so
+alone would not have; under its own 420 s soft deadline; then inside the same question wall as every slot, so
 it can never push a question past its close. A drop that leaves too little time logs
 `FORECASTER_STANDBY ... action=skipped reason=budget`. Two drops still start one standby. It is built exactly
 as a slot (`llm_configs.build_standby_forecaster_llm`, after the run-start check) and has no fallback:
 delisted at run start (a `forecaster_standby` swap to `none`, which leaves the Kira status green), or already
-running as a healed slot (lightning is the slots' first fallback), there is simply no standby that run. A paid
+running as a healed slot (it is also the slots' first fallback), there is simply no standby that run. A paid
 roster has none. It never masks slot health: `FORECASTERS_SURVIVED`, the unpublished question's "Only k/n
 forecasters succeeded" ERROR and `WALLCLOCK_ABORT` count the three configured slots and report a started
 standby apart (`standby=`), so the scheduler's survival streak still sees a slot that keeps dropping. Its
 answer still counts toward `MIN_FORECASTERS_TO_PUBLISH`.
 
-**It shares lightning with the plain support stand-in (queue 6, 2026-12-15).** Queue 5 had taken lightning out
+**nemotron-3-nano-omni took over from lightning (queue 8, 2026-12-16).** muse-ember-1.1:free was withdrawn and
+lightning took its slot, which left no standby. nano-omni was the only other free model that landed its probe
+forecasts: 10 of 10 on saved live prompts, walls 77 / 195 / 276 s (min / median / max), `rung=block` on 9 and
+`repair` on 1 (the table is in docs/roster_history.md, 2026-12-16). The deadline went from 300 to 420 s, about
+1.5 times its slowest probe; the price is up to 120 s more on a question that already lost a slot.
+
+**Lightning as the plain support stand-in (queue 6, 2026-12-15).** Written while lightning was the standby; the
+counts still carry the exemption above ("support_model_route"). Queue 5 had taken lightning out
 of `FREE_TIER_SUPPORT_MODEL_FALLBACKS` to spare it for the standby, which moved the support 429 retries onto
 gemma-4-26b (429 on 5 of 6 probed parses, and the loser of the parser bake-off). The live logs of the 24 h
 after ac4b9c6 went live (2026-12-14 14:53:31 UTC, 123 runs to 2026-12-15 15:23) decided it back. Every one of
