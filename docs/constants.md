@@ -265,7 +265,17 @@ No support or schema role ever runs on a slug one of the three free forecaster s
 (`FREE_TIER_FORECASTER_MODELS` after the run-start swaps): a helper call there spends the per-model upstream
 rate limit the forecasters need (review of 5438c41). The standby's slug is not covered: lightning is both the
 standby and the plain roles' 429 stand-in, on the headroom the live logs show
-("FREE_TIER_STANDBY_FORECASTER_MODEL"). `fallback_openrouter.build_free_support_llm` enforces it at build time: a kind
+("FREE_TIER_STANDBY_FORECASTER_MODEL").
+
+One exception, `FREE_SUPPORT_STAND_IN_MAY_SHARE_A_SLOT` (queue 8, 2026-12-16): the parser's and the financial
+classifier's 429 stand-in may be lightning even while lightning runs as a forecaster slot. Their own model
+never moves onto a slot, and no other role is exempt. muse-ember-1.1:free was delisted at 08:08 UTC that day
+and the run-start check healed its slot onto lightning, so the rule moved every plain role's stand-in to
+gemma-4-26b. In the one question forecast in the next 20 runs, the classifier's stand-in call there got a 429
+and the classifier was lost; the parser happened not to need its stand-in. On lightning the same two roles had
+answered 32 of 32 (classifier) and 5 of 5 (parser) stand-in calls, with no 429 in its 101 calls. Both are light
+calls, one each per question at most, against a forecaster call per question on the slot. The market author and
+ranker gain nothing from lightning inside their walls (queue 7 above), and the other roles keep the rule. `fallback_openrouter.build_free_support_llm` enforces it at build time: a kind
 whose slug a forecaster holds takes the next listed fallback that no forecaster holds, its 429 stand-in
 is chosen the same way, and with nothing left the role gets an `UnavailableFreeSupportLlm` that fails at
 once (`FREE_SUPPORT_SKIPPED`, a `NoFreeSupportModelError`, a `NotFoundError` like the old 404) into the

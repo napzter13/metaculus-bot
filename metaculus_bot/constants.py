@@ -331,6 +331,16 @@ FREE_TIER_SUPPORT_MODEL_FALLBACKS: tuple[str, ...] = (
     "openrouter/google/gemma-4-26b-a4b-it:free",
     "openrouter/z-ai/glm-5.3:free",
 )
+# The one exception to "no support call on a live forecaster slot": these two roles may still take
+# nemotron-3.5-lightning as their 429 STAND-IN while it runs as a forecaster slot (the stand-in only; their own
+# model never moves onto a slot). Both are light calls: on lightning they answered 32 of 32 (classifier) and 5
+# of 5 (parser) with no 429 in 101 stand-in calls. When muse-ember was delisted (2026-12-16 08:08 UTC) and a
+# slot healed onto lightning, the rule moved them to gemma-4-26b, and the first classifier stand-in call there
+# got a 429 at once. Every other role keeps the rule. Receipt: docs/constants.md "support_model_route".
+FREE_SUPPORT_STAND_IN_MAY_SHARE_A_SLOT: dict[str, frozenset[str]] = {
+    "parser": frozenset({"openrouter/nvidia/nemotron-3.5-lightning:free"}),
+    "financial_classifier": frozenset({"openrouter/nvidia/nemotron-3.5-lightning:free"}),
+}
 # Support roles that demand a strict JSON schema (response_format with provider.require_parameters: the
 # page digest, the parser's constrained path, the gap-fill analyzer) cannot run on FREE_TIER_SUPPORT_MODEL:
 # no gemma endpoint supports structured_outputs, so OpenRouter answers 404 "No endpoints found that can

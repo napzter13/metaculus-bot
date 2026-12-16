@@ -10,6 +10,7 @@ from forecasting_tools import GeneralLlm
 from metaculus_bot.constants import (
     CREDIT_ALERT_RESUME_DATE,
     FREE_ROUTABLE_SUPPORT_ROLES,
+    FREE_SUPPORT_STAND_IN_MAY_SHARE_A_SLOT,
     FREE_TIER_FORECASTER_MODELS,
     FREE_TIER_STANDBY_FORECASTER_MODEL,
     FREE_TIER_STRUCTURED_SUPPORT_MODEL,
@@ -595,6 +596,8 @@ def build_free_support_llm(role: str, *, structured: bool, **kwargs: Any) -> Gen
     call there spends the per-model rate limit the forecasters need (review of 5438c41). When the kind's
     slug is one, the next listed fallback that is not takes its place; with none left the role gets an
     ``UnavailableFreeSupportLlm`` and fails soft at once, as it did before this route had a model for it.
+    The one exception is ``FREE_SUPPORT_STAND_IN_MAY_SHARE_A_SLOT``: the parser's and the financial
+    classifier's stand-in may be lightning while it is a slot.
     """
     if structured:
         configured, fallbacks, roster_role = (
@@ -614,7 +617,9 @@ def build_free_support_llm(role: str, *, structured: bool, **kwargs: Any) -> Gen
         model = next_listed_free(model, fallbacks, avoid=taken)
     if model is None:
         return UnavailableFreeSupportLlm(model=configured, role=role, **kwargs)
-    return FreeSupportLlm(model=model, role=role, alternate=next_listed_free(model, fallbacks, avoid=taken), **kwargs)
+    stand_in_avoid = taken - FREE_SUPPORT_STAND_IN_MAY_SHARE_A_SLOT.get(role, frozenset())
+    alternate = next_listed_free(model, fallbacks, avoid=stand_in_avoid)
+    return FreeSupportLlm(model=model, role=role, alternate=alternate, **kwargs)
 
 
 def _build_free_support_llm(role: str, **kwargs: Any) -> GeneralLlm:

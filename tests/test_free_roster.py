@@ -22,6 +22,7 @@ from metaculus_bot.constants import (
     FREE_ROSTER_MIN_FREE_IDS,
     FREE_ROSTER_MIN_LISTED_IDS,
     FREE_ROUTABLE_SUPPORT_ROLES,
+    FREE_SUPPORT_STAND_IN_MAY_SHARE_A_SLOT,
     FREE_TIER_FORECASTER_MODELS,
     FREE_TIER_STRUCTURED_SUPPORT_MODEL,
     FREE_TIER_STRUCTURED_SUPPORT_MODEL_FALLBACKS,
@@ -327,6 +328,82 @@ def _every_support_llm() -> list[GeneralLlm]:
     return built
 
 
+_LIGHTNING = "openrouter/nvidia/nemotron-3.5-lightning:free"
+
+
+class TestTwoLightRolesKeepLightningAsTheirStandIn:
+    """Queue 8: muse-ember was delisted 2026-12-16 and a slot healed onto lightning. The parser and the financial
+    classifier keep lightning as their 429 stand-in (5/5 and 32/32 on it); every other role keeps the rule."""
+
+    def test_the_exemption_is_exactly_two_roles_on_lightning(self) -> None:
+        assert {
+            "parser": frozenset({_LIGHTNING}),
+            "financial_classifier": frozenset({_LIGHTNING}),
+        } == FREE_SUPPORT_STAND_IN_MAY_SHARE_A_SLOT
+        assert FREE_TIER_SUPPORT_MODEL_FALLBACKS[0] == _LIGHTNING
+        assert set(FREE_SUPPORT_STAND_IN_MAY_SHARE_A_SLOT) <= FREE_ROUTABLE_SUPPORT_ROLES
+
+    @staticmethod
+    def _muse_ember_delisted() -> frozenset[str]:
+        every = {*FREE_TIER_FORECASTER_MODELS, *_FALLBACKS, FREE_TIER_SUPPORT_MODEL, *FREE_TIER_SUPPORT_MODEL_FALLBACKS}
+        listed = _listed(*(every - {"openrouter/meta/muse-ember-1.1:free"}), FREE_TIER_STRUCTURED_SUPPORT_MODEL)
+        check_free_roster(llm_configs.free_roster_roles(), fetch=lambda: listed)
+        live = frozenset(llm.model for llm in llm_configs.build_free_tier_run_llms()["forecasters"])
+        assert _LIGHTNING in live
+        assert len(live) == 3
+        return live
+
+    def test_the_parser_and_the_classifier_stand_in_on_lightning(self, free_mode: None) -> None:
+        live = self._muse_ember_delisted()
+        parser = llm_configs._build_parser_llm()
+        classifier = build_llm_with_openrouter_fallback("openrouter/openai/gpt-6-luna", role="financial_classifier")
+        for llm in (parser, classifier):
+            assert isinstance(llm, FreeSupportLlm)
+            assert llm.model == FREE_TIER_SUPPORT_MODEL  # its own model never moves onto a slot
+            assert llm.model not in live
+            assert llm.alternate_model == _LIGHTNING
+
+    @pytest.mark.parametrize("role", ["parser", "financial_classifier"])
+    def test_their_own_model_still_never_runs_on_the_slot(self, free_mode: None, role: str) -> None:
+        """gemma-4-31b delisted as well: the support swap puts the role's own model on lightning, a slot, so it
+        moves on to gemma-4-26b; only the stand-in may be lightning."""
+        every = {*FREE_TIER_FORECASTER_MODELS, *_FALLBACKS, FREE_TIER_SUPPORT_MODEL, *FREE_TIER_SUPPORT_MODEL_FALLBACKS}
+        gone = {"openrouter/meta/muse-ember-1.1:free", FREE_TIER_SUPPORT_MODEL}
+        listed = _listed(*(every - gone), FREE_TIER_STRUCTURED_SUPPORT_MODEL)
+        check_free_roster(llm_configs.free_roster_roles(), fetch=lambda: listed)
+        live = {llm.model for llm in llm_configs.build_free_tier_run_llms()["forecasters"]}
+        assert _LIGHTNING in live
+        llm = build_llm_with_openrouter_fallback("openrouter/openai/gpt-6-luna", role=role)
+        assert isinstance(llm, FreeSupportLlm)
+        assert llm.model == "openrouter/google/gemma-4-26b-a4b-it:free"
+        assert llm.alternate_model == _LIGHTNING
+
+    @pytest.mark.parametrize("role", sorted(FREE_ROUTABLE_SUPPORT_ROLES - {"parser", "financial_classifier"}))
+    def test_every_other_role_keeps_off_the_slot(self, free_mode: None, role: str) -> None:
+        live = self._muse_ember_delisted()
+        llm = build_llm_with_openrouter_fallback("openrouter/openai/gpt-6-luna", role=role)
+        assert isinstance(llm, FreeSupportLlm)
+        assert llm.alternate_model not in live
+        assert llm.alternate_model == "openrouter/google/gemma-4-26b-a4b-it:free"
+
+    @pytest.mark.parametrize("role", ["parser", "financial_classifier"])
+    def test_their_schema_kind_is_untouched(self, free_mode: None, role: str) -> None:
+        live = self._muse_ember_delisted()
+        llm = build_llm_with_openrouter_fallback("openrouter/openai/gpt-6-luna", role=role, response_format=_SCHEMA)
+        assert isinstance(llm, FreeSupportLlm)
+        assert llm.model == FREE_TIER_STRUCTURED_SUPPORT_MODEL
+        assert llm.alternate_model is None
+        assert llm.model not in live
+
+    def test_with_lightning_no_slot_nothing_changes(self, free_mode: None) -> None:
+        every = {*FREE_TIER_FORECASTER_MODELS, *_FALLBACKS, FREE_TIER_SUPPORT_MODEL, *FREE_TIER_SUPPORT_MODEL_FALLBACKS}
+        check_free_roster(llm_configs.free_roster_roles(), fetch=lambda: _listed(*every))
+        for role in sorted(FREE_ROUTABLE_SUPPORT_ROLES):
+            llm = build_llm_with_openrouter_fallback("openrouter/openai/gpt-6-luna", role=role)
+            assert isinstance(llm, FreeSupportLlm)
+            assert llm.alternate_model == _LIGHTNING
+
+
 class TestSupportNeverOnAForecasterSlot:
     """Review of 5438c41: helper traffic on a forecaster's slug spends the rate limit the forecasters need."""
 
@@ -373,7 +450,8 @@ class TestSupportNeverOnAForecasterSlot:
                 continue
             assert isinstance(llm, FreeSupportLlm)
             assert llm.model not in live, llm.model
-            assert llm.alternate_model not in live, llm.alternate_model
+            exempt = FREE_SUPPORT_STAND_IN_MAY_SHARE_A_SLOT.get(llm._role, frozenset())
+            assert llm.alternate_model not in live - exempt, (llm._role, llm.alternate_model)
 
     @pytest.mark.asyncio
     async def test_a_schema_role_whose_model_a_forecaster_took_fails_soft_at_once(
