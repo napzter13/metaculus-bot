@@ -23,10 +23,12 @@ from metaculus_bot.constants import (
     CREDIT_ALERT_RESUME_DATE,
     DONATED_OPENROUTER_KEY_ENABLED_ENV,
     MANTIC_TOKEN_ENV,
+    TOURNAMENT_ID,
     credit_alerts_active,
 )
 from metaculus_bot.forecaster import TemplateForecaster
 from metaculus_bot.research.orchestrator import ResearchOrchestrator
+from metaculus_bot.tournament_set import TournamentSet
 
 # Injected rather than read from the clock, so both suppression branches keep running forever.
 DURING_SUPPRESSION = date(2026, 7, 25)
@@ -122,6 +124,8 @@ def _cli_main_test_mode(
             patch("metaculus_bot.cli.apply_publish_hardening"),
             patch("metaculus_bot.cli.apply_fetch_hardening"),
             patch("metaculus_bot.cli.check_tournament_dates", return_value=tournament_stale),
+            # The tournament mode reads Metaculus's tournaments list at startup; the configured season, as read.
+            patch("metaculus_bot.cli.resolve_tournament_set", return_value=_CONFIGURED_SET),
             # Left unpinned, FALL_CUP_REMINDER_DATE would flip this whole suite red off the real clock.
             patch("metaculus_bot.cli.check_fall_cup_reminder", return_value=fall_cup_reminder),
             # Both preflights make a real unauthenticated GET to the platform host; stub them to stay hermetic.
@@ -138,6 +142,9 @@ def _cli_main_test_mode(
             yield stub_telemetry
     finally:
         sys.argv = argv_backup
+
+
+_CONFIGURED_SET = TournamentSet(ids=(TOURNAMENT_ID,), source="api", reason="ok")
 
 
 def _forecaster_class() -> MagicMock:

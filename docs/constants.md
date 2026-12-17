@@ -23,7 +23,7 @@ so the cleaner per-request error fires first when it can. Dated levers (credit a
 degradation, the cup reminder) read the calendar at CALL time rather than at import, so a
 long-lived process crosses the date without a redeploy and tests inject a fixed date.
 
-## TOURNAMENT IDs, UPDATE THESE EACH QUARTER/SEASON
+## TOURNAMENT IDs, UPDATE THESE EACH QUARTER/SEASON (the run also finds new bot seasons itself)
 
 ### TOURNAMENT_ID, TOURNAMENT_END_DATE, TOURNAMENT_HARD_STOP_WEEKS
 
@@ -42,7 +42,41 @@ bots_only. So `TOURNAMENT_ID` is `fall-futureeval-2026` (project id 33121) and
 `TOURNAMENT_END_DATE` is 2027-01-06, API-verified 2026-09-06.
 
 `TOURNAMENT_HARD_STOP_WEEKS` is two weeks of wiggle room past the end date before
-`check_tournament_dates` stops warning and raises.
+`check_tournament_dates` stops warning and raises. Since queue 9 it raises only while the run's tournament set
+holds the configured season alone; with another open season found it warns and the run goes on.
+
+### Tournament set discovery
+
+`METACULUS_TOURNAMENTS_PATH`, `TOURNAMENT_SET_MAX`, `TOURNAMENT_LIST_TIMEOUT_S`, `TOURNAMENT_LIST_WALL_S`,
+`BOT_TOURNAMENT_NAME_PATTERN`, `BOT_TOURNAMENT_SLUG_PATTERN` (queue 9, 2026-12-17; `tournament_set.py`).
+
+Bot seasons overlap and the next one appears under a new slug. From the tournaments list on 2026-12-17: Spring
+2026 (32916, `spring-aib-2026`) started 2026-01-05 while Fall 2025 (`fall-aib-2025`) forecast until 2026-01-06;
+Summer 2026 (33022) started 2026-05-18, twelve days after Spring's `forecasting_end_date` but before its
+`close_date`; Fall 2026 forecasts until 2027-01-06, and Spring 2027 was not listed yet. With one hard-coded
+`TOURNAMENT_ID` the bot forecast nothing of a new season until somebody edited this file.
+
+So a tournament run reads `/api/projects/tournaments/` once at start (`MetaculusClient`'s base URL and token,
+20 s per request, 30 s wall) and forecasts every project that is open now and looks like a bot season. The list
+is one unpaged JSON array of every project (203 rows) and carries no owner, so "run by Metaculus" rests on what
+only Metaculus publishes:
+
+- `type` is `tournament` and `prize_pool` is above zero;
+- the name says FutureEval, or the slug is in the `aib` / `futureeval` family (`aibq4`, `fall-aib-2025`,
+  `summer-futureeval-2026`, `fall-futureeval-2026`); either is enough, because both changed once already;
+- `bot_leaderboard_status` does not start with `exclude` (every bot season reads `bots_only` or `include`;
+  "AI Pathways Tournament", with a $5,000 prize, reads `exclude_and_show`);
+- not MiniBench, which has its own workflow;
+- `start_date <= now < forecasting_end_date`, so a season published early waits for its start.
+
+`TOURNAMENT_ID` is the floor: in the set, first, through the whole day `TOURNAMENT_END_DATE`. At most
+`TOURNAMENT_SET_MAX` (3) projects; past that the newest seasons win. Anything wrong with the list (a network
+error, a 429, a body that is not a list of rows, a list without the configured season, which every real list
+carries because past seasons stay on it) leaves `TOURNAMENT_ID` alone in the set, so the run is never worse than
+before. A post two projects share is forecast once, and each research record is labelled with the season its post
+came from. The `TOURNAMENT_SET` marker (docs/telemetry_markers.md) says what ran; a fallback is AMBER on Kira.
+`TOURNAMENT_ID` still needs updating each season, for the floor, the archive label of a one-season run and the
+fallback, but a late update no longer costs a season's first questions.
 
 ### METACULUS_CUP_ID
 

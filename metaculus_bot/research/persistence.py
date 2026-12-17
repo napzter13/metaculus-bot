@@ -21,6 +21,12 @@ class ResearchPersistenceWriter:
         self._tournament_id = tournament_id
         self._run_id = run_id
         self._records: list[dict] = []
+        # Posts of a multi-tournament run, each labelled with the tournament it was fetched from.
+        self._post_labels: dict[int, str] = {}
+
+    def label_post(self, post_id: int, tournament_id: str) -> None:
+        """File ``post_id``'s record under ``tournament_id`` instead of the run's label."""
+        self._post_labels[post_id] = tournament_id
 
     def record(
         self,
@@ -61,7 +67,9 @@ class ResearchPersistenceWriter:
             "provider_results": provider_results if provider_results is not None else [],
             "run_mode": self._run_mode,
             "platform": self._platform,
-            "tournament_id": self._tournament_id,
+            "tournament_id": self._post_labels.get(post_id, self._tournament_id)
+            if post_id is not None
+            else self._tournament_id,
             "timestamp": datetime.now(UTC).isoformat(),
             "run_id": self._run_id,
             "research_chars": len(research_text),

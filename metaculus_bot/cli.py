@@ -3,7 +3,7 @@ import asyncio
 import logging
 import os
 import sys
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from typing import Any, Literal, NamedTuple, NoReturn, get_args
 
 from forecasting_tools import ForecastReport, MetaculusApi
@@ -22,6 +22,7 @@ from metaculus_bot.constants import (
     PLATFORM_METACULUS,
     TEST_QUESTIONS_OVERRIDE_ENV,
     TOURNAMENT_ID,
+    TournamentExpiredError,
     check_fall_cup_reminder,
     check_tournament_dates,
     credit_alerts_active,
@@ -67,6 +68,7 @@ from metaculus_bot.mantic import (
 )
 from metaculus_bot.publish_hardening import apply_publish_hardening
 from metaculus_bot.research.persistence import ResearchPersistenceWriter
+from metaculus_bot.tournament_set import others_than_configured, resolve_tournament_set
 
 logger = logging.getLogger(__name__)
 
@@ -279,23 +281,26 @@ def _post_ids_csv(post_ids: Iterable[int | None]) -> str:
 
 def _tournament_source(
     template_bot: TemplateForecaster,
-    tournament_id: int | str,
+    tournament_ids: Sequence[int | str],
     only_posts: frozenset[int] | None,
+    label_post: Callable[[int, str], None] | None = None,
 ) -> Callable[[], Awaitable[list[Any]]]:
-    """Forecast-factory over one tournament's open questions, narrowed to ``only_posts`` when set.
+    """Forecast-factory over the open questions of ``tournament_ids``, narrowed to ``only_posts`` when set.
 
-    Unfiltered, this is the framework's own ``forecast_on_tournament``, untouched. Filtered, the
-    question-list fetch it makes internally runs here instead, on the same injected client (the
-    ``ManticClient`` in mantic mode), and only the posts asked for reach ``forecast_questions``;
-    a filter that matches nothing forecasts nothing rather than the whole tournament. Like the
-    URL resolves in ``_test_questions_source`` the fetch is synchronous and stays outside the
-    event loop, with only the forecast deferred into the factory. The ``ONLY_POSTS`` marker
-    records the request against what the tournament held open, so a smoke run's log says
-    which question it spent on.
+    One tournament, unfiltered, is the framework's own ``forecast_on_tournament``, untouched. Otherwise the
+    question-list fetches it would make run here instead, on the same injected client (the ``ManticClient`` in
+    mantic mode), one per tournament, and a question two tournaments share is forecast once
+    (``_open_questions``). With a filter only the posts asked for reach ``forecast_questions``; a filter that
+    matches nothing forecasts nothing rather than the whole set. Like the URL resolves in
+    ``_test_questions_source`` the fetches are synchronous and stay outside the event loop, with only the
+    forecast deferred into the factory. The ``ONLY_POSTS`` marker records the request against what the set
+    held open, so a smoke run's log says which question it spent on.
     """
+    if only_posts is None and len(tournament_ids) == 1:
+        return lambda: template_bot.forecast_on_tournament(tournament_ids[0], return_exceptions=True)
+    open_questions = _open_questions(template_bot, tournament_ids, label_post)
     if only_posts is None:
-        return lambda: template_bot.forecast_on_tournament(tournament_id, return_exceptions=True)
-    open_questions = template_bot.metaculus_client.get_all_open_questions_from_tournament(tournament_id)
+        return lambda: template_bot.forecast_questions(open_questions, return_exceptions=True)
     matched = [question for question in open_questions if question.id_of_post in only_posts]
     logger.info(
         f"ONLY_POSTS: requested={_post_ids_csv(only_posts)} "
@@ -306,14 +311,46 @@ def _tournament_source(
         logger.warning(
             "--only-posts matched none of the %d open question(s) in tournament %s; forecasting nothing",
             len(open_questions),
-            tournament_id,
+            ",".join(str(tournament_id) for tournament_id in tournament_ids),
         )
         return _forecast_nothing
     return lambda: template_bot.forecast_questions(matched, return_exceptions=True)
 
 
+def _open_questions(
+    template_bot: TemplateForecaster,
+    tournament_ids: Sequence[int | str],
+    label_post: Callable[[int, str], None] | None,
+) -> list[Any]:
+    """Every open question of every tournament in the set, each once, in fetch order.
+
+    A post can sit in two projects, and the framework's re-spend guard only skips questions forecast in an
+    EARLIER run, so the set is de-duplicated here. ``label_post`` hears which tournament each post came from
+    (the first that listed it), for the research archive's label.
+    """
+    seen: set[tuple[Any, Any]] = set()
+    questions: list[Any] = []
+    for tournament_id in tournament_ids:
+        for question in template_bot.metaculus_client.get_all_open_questions_from_tournament(tournament_id):
+            key = (question.id_of_post, question.id_of_question)
+            if key in seen:
+                continue
+            seen.add(key)
+            questions.append(question)
+            if label_post is not None and question.id_of_post is not None:
+                label_post(question.id_of_post, str(tournament_id))
+    if len(tournament_ids) > 1:
+        logger.info("Tournament set %s holds %d open question(s)", ",".join(map(str, tournament_ids)), len(questions))
+    return questions
+
+
 def _question_source(
-    template_bot: TemplateForecaster, run_mode: RunMode, *, only_posts: frozenset[int] | None
+    template_bot: TemplateForecaster,
+    run_mode: RunMode,
+    *,
+    only_posts: frozenset[int] | None,
+    tournament_ids: Sequence[str] = (TOURNAMENT_ID,),
+    label_post: Callable[[int, str], None] | None = None,
 ) -> Callable[[], Awaitable[list[Any]]]:
     """Resolve one run mode to the factory that forecasts its questions.
 
@@ -324,24 +361,25 @@ def _question_source(
 
     Every tournament-shaped mode pins ``skip_previously_forecasted_questions`` on so a
     re-run can't re-spend on questions already forecast, and honours ``only_posts``
-    (``_tournament_source``); the parser refuses that filter for ``test_questions``.
+    (``_tournament_source``); the parser refuses that filter for ``test_questions``. The tournament mode
+    forecasts ``tournament_ids``, the run's discovered set (``tournament_set.resolve_tournament_set``).
     """
     if run_mode == "tournament":
         # to not risk explosive spend, we won't update preds.
         template_bot.skip_previously_forecasted_questions = True
-        return _tournament_source(template_bot, TOURNAMENT_ID, only_posts)
+        return _tournament_source(template_bot, tournament_ids, only_posts, label_post)
     if run_mode == "minibench":
         # to not risk explosive spend, we won't update preds.
         template_bot.skip_previously_forecasted_questions = True
-        return _tournament_source(template_bot, MetaculusApi.CURRENT_MINIBENCH_ID, only_posts)
+        return _tournament_source(template_bot, (MetaculusApi.CURRENT_MINIBENCH_ID,), only_posts)
     if run_mode in ("quarterly_cup", "metaculus_cup"):
         # Regularly open questions; to not risk explosive spend, we won't update preds.
         template_bot.skip_previously_forecasted_questions = True
-        return _tournament_source(template_bot, METACULUS_CUP_ID, only_posts)
+        return _tournament_source(template_bot, (METACULUS_CUP_ID,), only_posts)
     if run_mode == "mantic":
         # Mantic's platform via the ManticClient main injects; to not risk explosive spend, we won't update preds.
         template_bot.skip_previously_forecasted_questions = True
-        return _tournament_source(template_bot, MANTIC_TOURNAMENT_ID, only_posts)
+        return _tournament_source(template_bot, (MANTIC_TOURNAMENT_ID,), only_posts)
     if run_mode == "test_questions":
         # Example questions are a good way to test the bot's performance on a single question
         return _test_questions_source(template_bot)
@@ -363,16 +401,19 @@ def persisted_platform(run_mode: RunMode) -> str:
     return PLATFORM_MANTIC if run_mode == "mantic" else PLATFORM_METACULUS
 
 
-def persisted_tournament_id(run_mode: RunMode) -> str:
+def persisted_tournament_id(run_mode: RunMode, tournament_ids: Sequence[str] = (TOURNAMENT_ID,)) -> str:
     """The tournament label this run's research records are archived under.
 
     Pure, and keyed on the run mode rather than pinned to ``TOURNAMENT_ID``, because residual
     analysis buckets and joins on this label: a cup run labelled with the BOT tournament's slug
     is silent data corruption. ``test_questions`` deliberately keeps ``TOURNAMENT_ID``, and an
-    unknown mode raises rather than mislabel a whole run's archive. Reasoning:
-    docs/architecture.md "The research-archive label".
+    unknown mode raises rather than mislabel a whole run's archive. A tournament run is labelled with the
+    first id of its set, and a run over several tournaments labels each post with its own
+    (``ResearchPersistenceWriter.label_post``). Reasoning: docs/architecture.md "The research-archive label".
     """
-    if run_mode in ("tournament", "test_questions"):
+    if run_mode == "tournament":
+        return tournament_ids[0]
+    if run_mode == "test_questions":
         return TOURNAMENT_ID
     if run_mode == "minibench":
         return str(MetaculusApi.CURRENT_MINIBENCH_ID)
@@ -384,7 +425,12 @@ def persisted_tournament_id(run_mode: RunMode) -> str:
 
 
 def _run_forecasts(
-    template_bot: TemplateForecaster, run_mode: RunMode, *, only_posts: frozenset[int] | None = None
+    template_bot: TemplateForecaster,
+    run_mode: RunMode,
+    *,
+    only_posts: frozenset[int] | None = None,
+    tournament_ids: Sequence[str] = (TOURNAMENT_ID,),
+    label_post: Callable[[int, str], None] | None = None,
 ) -> list[Any]:
     """Forecast one run mode's questions, on one event loop, with the callback drain.
 
@@ -392,11 +438,13 @@ def _run_forecasts(
     return, and ``_forecast_with_callback_drain`` drains litellm's success callbacks
     inside it while the queue bound to it is still alive.
     """
-    source = _question_source(template_bot, run_mode, only_posts=only_posts)
+    source = _question_source(
+        template_bot, run_mode, only_posts=only_posts, tournament_ids=tournament_ids, label_post=label_post
+    )
     return asyncio.run(_forecast_with_callback_drain(source))
 
 
-def _check_tournament_dates(run_mode: RunMode) -> bool:
+def _check_tournament_dates(run_mode: RunMode, tournament_ids: Sequence[str] = (TOURNAMENT_ID,)) -> bool:
     """Run the mode's stale-slug check at startup; True only when the MANTIC slug is past its end date.
 
     ``check_tournament_dates`` (constants.py) warns from the UTC day after a slug's end date (the
@@ -409,9 +457,23 @@ def _check_tournament_dates(run_mode: RunMode) -> bool:
     the verdict is held and reddens the run after publishing, the same shape as the fall-cup
     reminder; the shared hard stop is untouched. The cup and minibench slugs carry no end date and
     are not checked.
+
+    The hard stop exists to make somebody point the bot at the new season. Once discovery has found an open
+    season besides ``TOURNAMENT_ID`` the bot already forecasts it, so the stop warns instead of ending the run;
+    with the configured id alone in the set it raises exactly as before.
     """
     if run_mode == "tournament":
-        check_tournament_dates(logger)
+        try:
+            check_tournament_dates(logger)
+        except TournamentExpiredError:
+            if not (others := others_than_configured(tournament_ids)):
+                raise
+            logger.warning(
+                "Tournament '%s' is past its hard stop; forecasting %s, found open by discovery. "
+                "Update TOURNAMENT_ID and TOURNAMENT_END_DATE in constants.py.",
+                TOURNAMENT_ID,
+                ",".join(others),
+            )
         return False
     if run_mode == "mantic":
         return check_tournament_dates(
@@ -461,7 +523,9 @@ def main() -> None:
 
     # ERROR now, red exit after publishing, every run mode. See docs/operations.md "the exit ladder".
     fall_cup_reminder = check_fall_cup_reminder(logger)
-    mantic_tournament_stale = _check_tournament_dates(run_mode)
+    # Before the date check, which reads it: a new season found here keeps the old one's hard stop from ending the run.
+    tournament_ids = resolve_tournament_set().ids if run_mode == "tournament" else (TOURNAMENT_ID,)
+    mantic_tournament_stale = _check_tournament_dates(run_mode, tournament_ids)
 
     # Wire research persistence if enabled (production GHA runs set this env var)
     research_writer = None
@@ -470,7 +534,7 @@ def main() -> None:
         research_writer = ResearchPersistenceWriter(
             run_mode=run_mode,
             platform=persisted_platform(run_mode),
-            tournament_id=persisted_tournament_id(run_mode),
+            tournament_id=persisted_tournament_id(run_mode, tournament_ids),
             run_id=os.environ.get("GITHUB_RUN_ID", "local"),
         )
         research_sink = research_writer.record
@@ -505,7 +569,13 @@ def main() -> None:
     forecast_reports: list[Any] = []
     transient_fetch_error: Exception | None = None
     try:
-        forecast_reports = _run_forecasts(template_bot, run_mode, only_posts=only_posts)
+        forecast_reports = _run_forecasts(
+            template_bot,
+            run_mode,
+            only_posts=only_posts,
+            tournament_ids=tournament_ids,
+            label_post=None if research_writer is None else research_writer.label_post,
+        )
     # Boundary: classify, then re-raise anything that is not a pure connectivity blip.
     except Exception as exc:  # HARNESS-SCAN-EXEMPT-broad-except  # re-raised below unless it is a network blip
         if not is_transient_network_error(exc) or _llm_calls_booked():

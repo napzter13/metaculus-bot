@@ -122,6 +122,11 @@ supply probe's per-slug rows, which is a silent data-corruption bug rather than 
 cosmetic one: the label is the only thing on the record that says which competition the
 question came from, since `run_mode` distinguishes the pipeline and not the object.
 
+A tournament run is labelled with the first id of its tournament set (`tournament_set.py`), which is
+`TOURNAMENT_ID` while that season is open and the new season's slug once it alone is open. When the set holds
+two seasons, `ResearchPersistenceWriter.label_post` files each post under the season it was fetched from, so a
+question of the new season never lands in the old season's eras.
+
 `mantic` is labelled with the Mantic tournament slug, and `persisted_platform` stamps the
 platform (`mantic` or `metaculus`) beside it; what that platform field can and cannot
 protect against is in `docs/operations.md` "How the mode works".

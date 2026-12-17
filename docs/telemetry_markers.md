@@ -74,6 +74,7 @@ incidents behind the design.
 | `GAP_FILL_CUT_FOR_BUDGET` (matches `GAP_FILL_V1_CUT_FOR_BUDGET` / `GAP_FILL_V2_CUT_FOR_BUDGET`) | `research/gap_fill_stages.py` | Per-question mid-phase gap-fill cut. |
 | `PAID_PERSONAL_KEY_FALLBACK` (matches the log line `PAID PERSONAL-KEY FALLBACK`) | `fallback_openrouter.py:record_donated_key_fallback` | Per-call donated-to-personal key fallback WARN. |
 | `RUN_ALERTABLE_SUMMARY` (matches the log line `Run completed ... with N alertable ...`) | `cli.py` | The end-of-run alertable breakdown, emitted on every path. |
+| `TOURNAMENT_SET` | `tournament_set.py:resolve_tournament_set` | Run-start line of a tournament run: the bot seasons it forecasts and where the list came from. A fallback to the configured season is AMBER on Kira. |
 | `ONLY_POSTS` | `cli.py:_tournament_source` | The `--only-posts` smoke filter, one line per run that set it. |
 | `TRANSIENT_NETWORK_SKIP` | `cli.py:_skip_run_for_transient_network` | A run skipped (exit 0) because DNS, connect or a timeout failed in the identity preflight or the question fetch. |
 | `FREE_ROSTER_SWAP` | `free_roster.py:check_free_roster` | Run-start WARNING: a configured `:free` slug is missing from OpenRouter's public model list and runs as a listed stand-in (or `none`). Alertable: the Kira scheduler shows AMBER. |
@@ -1159,6 +1160,19 @@ and deliberately keeps the plain phrase.
 
 `mantic_post_drops`: posts the Mantic client could not parse, folded into `alertable` and rendered
 only when non-zero, so absent harvests as None.
+
+### TOURNAMENT_SET
+
+`TOURNAMENT_SET: ids=<slug,slug> source=api|configured reason=ok|unavailable|implausible|none_open`, once per
+tournament run, from `tournament_set.resolve_tournament_set`, before the stale-date check. `ids` is what the run
+forecasts, `TOURNAMENT_ID` first while it is open, at most `TOURNAMENT_SET_MAX` (3). `source=api` means
+Metaculus's tournaments list was read and planned (`reason=ok`). `source=configured` means `ids` is
+`TOURNAMENT_ID` alone: `reason=unavailable` (any failure to read the list, a 429 included; WARNING),
+`implausible` (a list that is empty, not rows, or lacks the configured season, which every real list carries;
+WARNING) or `none_open` (the list read fine and no bot season is open, the gap between two seasons; INFO). The
+Kira scheduler keeps the latest tournament run's verdict and is AMBER ("season discovery unavailable, forecast
+<ids> only") from a failure until a run reads the list again; `none_open` is not a failure. Added 2026-12-17
+(queue 9) so a new FutureEval season is forecast from its first day without a code change.
 
 ### ONLY_POSTS
 

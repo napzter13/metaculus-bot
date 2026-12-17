@@ -17,12 +17,22 @@ from metaculus_bot.config import load_environment
 from metaculus_bot.time_utils import _as_utc
 
 # =============================================================================
-# TOURNAMENT IDs - UPDATE THESE EACH QUARTER/SEASON
+# TOURNAMENT IDs - UPDATE THESE EACH QUARTER/SEASON (a tournament run also finds open bot seasons itself)
 # =============================================================================
 # The end date is the project's forecasting_end_date. Receipt: docs/constants.md "TOURNAMENT_ID".
 TOURNAMENT_ID: str = "fall-futureeval-2026"  # Fall 2026 FutureEval Bot Tournament (project ID: 33121)
 TOURNAMENT_END_DATE: str = "2027-01-06"  # forecasting_end_date on project 33121 (API-verified 2026-09-06)
 TOURNAMENT_HARD_STOP_WEEKS: int = 2  # ~2 weeks of wiggle room past close before erroring
+# The tournament run forecasts every open FutureEval bot season, found at run start; TOURNAMENT_ID above is the
+# floor, and the fallback when the list cannot be read. Receipt: docs/constants.md "Tournament set discovery".
+METACULUS_TOURNAMENTS_PATH: str = "/projects/tournaments/"
+TOURNAMENT_SET_MAX: int = 3
+TOURNAMENT_LIST_TIMEOUT_S: float = 20.0
+TOURNAMENT_LIST_WALL_S: float = 30.0
+# A bot season's name says FutureEval; its slug is in the aib / futureeval family (aibq4, fall-aib-2025,
+# summer-futureeval-2026). Either is enough, on a prize-pool tournament that does not exclude bots.
+BOT_TOURNAMENT_NAME_PATTERN: str = r"\bfuture\s?eval\b"
+BOT_TOURNAMENT_SLUG_PATTERN: str = r"(?:^|-)(?:aib|futureeval)(?:q\d+)?(?:-|$)"
 
 # The undated `metaculus-cup` slug now answers HTTP 400. Receipt: docs/constants.md "METACULUS_CUP_ID".
 METACULUS_CUP_ID: str = "metaculus-cup-fall-2026"

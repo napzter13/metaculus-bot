@@ -40,6 +40,9 @@ _ROSTER_CHECK_RE = re.compile(r"FREE_ROSTER_CHECK:\s*status=(?P<status>\S+)")
 # Free-roster roles whose swap is no roster problem: the bot's standby forecaster runs only on a question a slot
 # dropped out of, so a delisted standby (a swap to none) leaves the three configured slots exactly as they were.
 _NON_ROSTER_SWAP_ROLES = frozenset({"forecaster_standby"})
+# The tournament run's set (metaculus_bot/tournament_set.py); a failure reason means only the configured season ran.
+_TOURNAMENT_SET_RE = re.compile(r"TOURNAMENT_SET:\s*ids=(?P<ids>\S+)\s+source=(?P<source>\S+)\s+reason=(?P<reason>\S+)")
+_TOURNAMENT_SET_FAILURES = frozenset({"unavailable", "implausible"})
 _ROSTER_SWAP_RE = re.compile(
     r"FREE_ROSTER_SWAP:\s*role=(?P<role>\S+)\s+configured=(?P<configured>\S+)\s+replacement=(?P<replacement>\S+)"
 )
@@ -154,11 +157,14 @@ def scan_quality(path: Path) -> dict[str, Any]:
     ``primary``: ``(provider, status, fallback)`` per question's primary research provider; ``fallback`` names
     the rung that answered in its place (``gdelt``, ``openrouter``, ...) or is None. ``roster_checked``:
     the run-start free-roster check read the model list; ``roster_swaps``: ``configured->replacement``.
+    ``tournament_fallback``: None when the run logged no tournament set (every mode but the tournament), else
+    ``""`` when discovery worked or ``"<reason>, forecast <ids>"`` when the run fell back to the configured season.
     """
     survival: list[tuple[int, int]] = []
     primary: list[tuple[str, str, str | None]] = []
     swaps: list[str] = []
     checked = False
+    tournament_fallback: str | None = None
     try:
         with path.open("r", encoding="utf-8", errors="replace") as handle:
             for line in handle:
@@ -170,9 +176,18 @@ def scan_quality(path: Path) -> dict[str, Any]:
                     swaps.append(swap)
                 elif (match := _ROSTER_CHECK_RE.search(line)) is not None:
                     checked = checked or match["status"] == "ok"
+                elif (match := _TOURNAMENT_SET_RE.search(line)) is not None:
+                    failed = match["reason"] in _TOURNAMENT_SET_FAILURES
+                    tournament_fallback = f"{match['reason']}, forecast {match['ids']}" if failed else ""
     except OSError:
         pass
-    return {"survival": survival, "primary": primary, "roster_checked": checked, "roster_swaps": swaps}
+    return {
+        "survival": survival,
+        "primary": primary,
+        "roster_checked": checked,
+        "roster_swaps": swaps,
+        "tournament_fallback": tournament_fallback,
+    }
 
 
 def _short_slug(slug: str) -> str:

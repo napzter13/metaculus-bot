@@ -89,7 +89,7 @@ def fetch_served_model_ids(*, timeout: float = FREE_ROSTER_LIST_TIMEOUT_S) -> fr
     return ids
 
 
-def _within_wall_clock[T](fn: Callable[[], T], wall_s: float) -> T:
+def within_wall_clock[T](fn: Callable[[], T], wall_s: float) -> T:
     """``fn()``, or ``TimeoutError`` once ``wall_s`` has passed, whatever ``fn`` is stuck in.
 
     httpx's timeout bounds each operation, not the read: a body trickling in one byte per read, or a
@@ -194,7 +194,7 @@ def check_free_roster(
         return []
     try:
         # Late-bound so a test patches the module attribute; the default reads the live list.
-        served = _within_wall_clock(fetch or fetch_served_model_ids, FREE_ROSTER_LIST_WALL_S)
+        served = within_wall_clock(fetch or fetch_served_model_ids, FREE_ROSTER_LIST_WALL_S)
     except Exception as exc:  # noqa: BLE001  # HARNESS-SCAN-EXEMPT-broad-except  # any failure to read the list keeps the configured roster, never ends the run
         logger.warning("FREE_ROSTER_CHECK: status=unavailable error=%s", type(exc).__name__)
         return []

@@ -614,6 +614,11 @@ MARKER_SPECS: list[MarkerSpec] = [
         re.compile(r"ONLY_POSTS:\s*requested=(?P<requested>\S+)\s+matched=(?P<matched>\S+)\s+dropped=(?P<dropped>\d+)"),
     ),
     MarkerSpec(
+        "tournament_set",
+        # Why: says which bot seasons a tournament run forecast, and whether discovery fell back. Receipt: docs/telemetry_markers.md "TOURNAMENT_SET".
+        re.compile(r"TOURNAMENT_SET:\s*ids=(?P<ids>\S+)\s+source=(?P<source>\S+)\s+reason=(?P<reason>\S+)"),
+    ),
+    MarkerSpec(
         "transient_network_skip",
         # Why: a skipped slot reads as an idle one without it. Receipt: docs/telemetry_markers.md "TRANSIENT_NETWORK_SKIP".
         re.compile(r"TRANSIENT_NETWORK_SKIP:\s*stage=(?P<stage>\S+)\s+error=(?P<error>\S+)"),

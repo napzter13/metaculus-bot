@@ -69,7 +69,7 @@ RESEARCH_UP_STATUSES = frozenset({"ok", "inactive"})
 STAND_IN_PROVIDERS = frozenset({"gdelt"})
 # Summary order: what can newly go wrong first, so a fresh reason is never hidden behind a standing one
 # (research_down stays on for as long as the AskNews wallet is empty).
-_REASON_ORDER = ("survival", "roster", "research")
+_REASON_ORDER = ("survival", "roster", "tournament", "research")
 
 CommandFor = Callable[[Workflow], list[str]]
 
@@ -534,6 +534,9 @@ class Scheduler:
                 state.pop(legacy, None)
         if quality["roster_checked"]:
             state["roster_swaps"] = list(quality["roster_swaps"])
+        # get(): a quality dict from before the tournament set existed has no such key.
+        if (fallback := quality.get("tournament_fallback")) is not None:
+            state["tournament_fallback"] = fallback
 
     def _keyed_reasons(self, wf: Workflow) -> list[tuple[str, str]]:
         """``(kind, text)`` for each reason this workflow's runs are worse than they look, in
@@ -545,6 +548,8 @@ class Scheduler:
             reasons.append(("survival", f"forecasters {state.get('last_survival')} on {streak} questions in a row"))
         if state.get("roster_swaps"):
             reasons.append(("roster", f"free roster swapped {','.join(state['roster_swaps'])}"))
+        if state.get("tournament_fallback"):
+            reasons.append(("tournament", f"season discovery {state['tournament_fallback']} only"))
         if state.get("research_down"):
             note = state.get("research_note")
             if not note:  # state written before research_note existed

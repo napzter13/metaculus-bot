@@ -306,4 +306,40 @@ def test_scan_quality_reads_the_bot_markers_in_order(tmp_path: Path) -> None:
         "primary": [("asknews", "errored", None), ("asknews", "fallback", "gdelt")],
         "roster_checked": True,
         "roster_swaps": ["qwen3.8-27b->glm-5.3"],
+        "tournament_fallback": None,
     }
+
+
+_SET_OK = "TOURNAMENT_SET: ids=fall-futureeval-2026,spring-futureeval-2027 source=api reason=ok"
+_SET_DOWN = "TOURNAMENT_SET: ids=fall-futureeval-2026 source=configured reason=unavailable"
+_SET_ODD = "TOURNAMENT_SET: ids=fall-futureeval-2026 source=configured reason=implausible"
+_SET_GAP = "TOURNAMENT_SET: ids=fall-futureeval-2026 source=configured reason=none_open"
+
+
+class TestTournamentDiscovery:
+    """Queue 9: a tournament run that could not read the tournaments list forecasts the configured season alone,
+    and a new season would go unforecast, so it is amber until a run reads the list again."""
+
+    @pytest.mark.parametrize("line", [_SET_DOWN, _SET_ODD])
+    def test_a_fallback_is_amber_until_the_list_reads_again(self, tmp_path: Path, line: str) -> None:
+        sched = _walk(tmp_path, [[line]])
+        summary = _status(sched)["summary"]
+        assert _status(sched)["health"] == "amber"
+        reason = line.split("reason=")[1]
+        assert summary.startswith(f"AMBER: tournament season discovery {reason}, forecast fall-futureeval-2026 only"), (
+            summary
+        )
+        cleared = _walk(tmp_path / "cleared", [[line], [_SET_OK]])
+        assert _status(cleared)["health"] == "green"
+
+    def test_no_open_season_is_no_failure(self, tmp_path: Path) -> None:
+        assert _status(_walk(tmp_path, [[_SET_GAP]]))["health"] == "green"
+
+    def test_a_run_without_the_line_keeps_the_verdict(self, tmp_path: Path) -> None:
+        sched = _walk(tmp_path, [[_SET_DOWN], [_survived(1, 3)]])
+        assert _status(sched)["health"] == "amber"
+
+    def test_it_ranks_after_the_roster_and_before_research(self, tmp_path: Path) -> None:
+        sched = _walk(tmp_path, [[_primary(1, "errored"), _SET_DOWN, _SWAP, _CHECK_OK]])
+        summary = _status(sched)["summary"]
+        assert summary.index("free roster swapped") < summary.index("season discovery") < summary.index("research")
