@@ -37,7 +37,12 @@ from forecasting_tools.helpers import metaculus_client as ft_client
 
 from metaculus_bot import mantic
 from metaculus_bot.api_preflight import ApiIdentityError
-from metaculus_bot.constants import MANTIC_API_BASE_URL, MANTIC_FETCH_QUESTION_CEILING, MANTIC_TOURNAMENT_ID
+from metaculus_bot.constants import (
+    FORECASTING_PERMISSIONS,
+    MANTIC_API_BASE_URL,
+    MANTIC_FETCH_QUESTION_CEILING,
+    MANTIC_TOURNAMENT_ID,
+)
 from metaculus_bot.mantic import (
     ManticClient,
     get_post_drop_count,
@@ -540,7 +545,7 @@ class TestPreflightManticTournaments:
 
         assert len(_marker_lines(caplog, "MANTIC_TOURNAMENTS")) == 1
 
-    @pytest.mark.parametrize("permission", sorted(mantic._FORECASTING_PERMISSIONS))
+    @pytest.mark.parametrize("permission", sorted(FORECASTING_PERMISSIONS))
     def test_every_forecasting_role_passes(
         self, client: ManticClient, monkeypatch: pytest.MonkeyPatch, permission: str
     ):

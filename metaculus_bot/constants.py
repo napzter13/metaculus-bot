@@ -26,6 +26,9 @@ TOURNAMENT_HARD_STOP_WEEKS: int = 2  # ~2 weeks of wiggle room past close before
 # The tournament run forecasts every open FutureEval bot season, found at run start; TOURNAMENT_ID above is the
 # floor, and the fallback when the list cannot be read. Receipt: docs/constants.md "Tournament set discovery".
 METACULUS_TOURNAMENTS_PATH: str = "/projects/tournaments/"
+# The Metaculus backend's ObjectPermission roles that may forecast (projects/permissions.py); viewer and null only
+# read. Mantic, a Metaculus fork, uses the same roles. Receipt: docs/constants.md "Tournament set discovery".
+FORECASTING_PERMISSIONS: frozenset[str] = frozenset({"forecaster", "curator", "admin", "creator"})
 TOURNAMENT_SET_MAX: int = 3
 TOURNAMENT_LIST_TIMEOUT_S: float = 20.0
 TOURNAMENT_LIST_WALL_S: float = 30.0

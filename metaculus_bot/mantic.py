@@ -63,6 +63,7 @@ from forecasting_tools.helpers.metaculus_client import ApiFilter, GroupQuestionM
 
 from metaculus_bot.api_preflight import BODY_PREVIEW_CHARS, ApiIdentityError, TransientNetworkError
 from metaculus_bot.constants import (
+    FORECASTING_PERMISSIONS,
     MANTIC_API_BASE_URL,
     MANTIC_FETCH_QUESTION_CEILING,
     MANTIC_SITE_URL,
@@ -76,8 +77,6 @@ _QUANTITATIVE_WIRE_TYPE = "quantitative"
 _DISCRETE_TYPE = "discrete"
 # The registry's None sentinel (scripts/telemetry/markers._NONE_SENTINELS): harvests as None.
 _ABSENT = "n/a"
-# The Metaculus backend's ObjectPermission roles that may forecast (projects/permissions.py); viewer and null only read.
-_FORECASTING_PERMISSIONS: frozenset[str] = frozenset({"forecaster", "curator", "admin", "creator"})
 _BOTS_ONLY_LEADERBOARD = "bots_only"
 # Live, both tournament routes answer a mistyped or revoked token with a 403, not the 401 one expects.
 _AUTH_REJECTED_HINT = "A 401 or 403 ('Invalid token.') means MANTIC_TOKEN is not accepted."
@@ -307,10 +306,10 @@ def preflight_mantic_tournaments(client: ManticClient, tournament_id: str) -> No
     )
 
     permission = client.get_tournament(tournament_id).get("user_permission")
-    if permission not in _FORECASTING_PERMISSIONS:
+    if permission not in FORECASTING_PERMISSIONS:
         raise ApiIdentityError(
             f"MANTIC_TOKEN holds user_permission={permission!r} on tournament {tournament_id!r}, which does not "
-            f"allow forecasting (one of {sorted(_FORECASTING_PERMISSIONS)} does). Every question would be researched "
+            f"allow forecasting (one of {sorted(FORECASTING_PERMISSIONS)} does). Every question would be researched "
             "and forecast and then fail at the publish POST, so the run stops before any spend."
         )
 

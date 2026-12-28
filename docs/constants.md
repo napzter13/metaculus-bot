@@ -67,6 +67,11 @@ only Metaculus publishes:
 - `bot_leaderboard_status` does not start with `exclude` (every bot season reads `bots_only` or `include`;
   "AI Pathways Tournament", with a $5,000 prize, reads `exclude_and_show`);
 - not MiniBench, which has its own workflow;
+- the row's `user_permission`, the token's own role there, is one of `FORECASTING_PERMISSIONS` (forecaster,
+  curator, admin, creator; the same set the Mantic preflight uses). A season where the bot only views would be
+  researched and forecast at full cost and refused at every publish, so it is skipped with a WARNING naming it
+  (queue 10, 2026-12-28; the 12-17 list had ended seasons where the bot was a viewer). Only open bot seasons are
+  asked, and never the configured floor;
 - `start_date <= now < forecasting_end_date`, so a season published early waits for its start.
 
 `TOURNAMENT_ID` is the floor: in the set, first, through the whole day `TOURNAMENT_END_DATE`. At most

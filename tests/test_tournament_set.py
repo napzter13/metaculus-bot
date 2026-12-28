@@ -16,7 +16,12 @@ import httpx
 import pytest
 
 from metaculus_bot import tournament_set
-from metaculus_bot.constants import TOURNAMENT_ID, TOURNAMENT_SET_MAX
+from metaculus_bot.constants import (
+    FORECASTING_PERMISSIONS,
+    TOURNAMENT_ID,
+    TOURNAMENT_LIST_TIMEOUT_S,
+    TOURNAMENT_SET_MAX,
+)
 from metaculus_bot.tournament_set import TournamentSet, configured_is_open, is_open_bot_season, resolve_tournament_set
 from scripts.telemetry.markers import MARKER_SPECS
 
@@ -31,6 +36,7 @@ def _row(slug: str | None, name: str, start: str | None, end: str | None, **extr
         "start_date": start,
         "forecasting_end_date": end,
         "bot_leaderboard_status": "bots_only",
+        "user_permission": "forecaster",
     }
     row.update(extra)
     return row
@@ -117,6 +123,47 @@ class TestTheSet:
         assert len(chosen.ids) == TOURNAMENT_SET_MAX == 3
         assert chosen.ids == (TOURNAMENT_ID, "x4-futureeval-2027", "x3-futureeval-2027")
         assert any("capped at 3 of 5" in r.getMessage() for r in caplog.records)
+
+
+class TestTheBotMustBeAllowedToForecast:
+    """Queue 10: the list row carries the token's own ``user_permission``. A season where the bot only views would
+    be researched and forecast at full cost and then refused at every publish, so it is skipped, at WARNING."""
+
+    @pytest.mark.parametrize("permission", ["viewer", None, "", "owner?"])
+    def test_a_season_it_may_not_forecast_on_is_skipped(
+        self, permission: str | None, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        viewer = {**SPRING_2027, "user_permission": permission}
+        with caplog.at_level(logging.WARNING, logger="metaculus_bot.tournament_set"):
+            chosen = _resolve([*LIVE_SHAPED, viewer], OVERLAP)
+        assert chosen == TournamentSet((TOURNAMENT_ID,), "api", "ok")
+        assert (
+            f"Tournament set skips open bot season spring-futureeval-2027: user_permission={permission} "
+            "does not allow forecasting" in caplog.messages
+        )
+
+    @pytest.mark.parametrize("permission", sorted(FORECASTING_PERMISSIONS))
+    def test_every_forecasting_role_is_kept(self, permission: str) -> None:
+        assert {"forecaster", "curator", "admin", "creator"} == FORECASTING_PERMISSIONS
+        row = {**SPRING_2027, "user_permission": permission}
+        assert _resolve([*LIVE_SHAPED, row], OVERLAP).ids == (TOURNAMENT_ID, "spring-futureeval-2027")
+
+    def test_only_open_bot_seasons_are_asked(self, caplog: pytest.LogCaptureFixture) -> None:
+        """Ended seasons and look-alikes where the bot is a viewer say nothing: the skip names real candidates."""
+        viewers = [{**row, "user_permission": "viewer"} for row in LIVE_SHAPED if row is not FALL_2026]
+        with caplog.at_level(logging.WARNING, logger="metaculus_bot.tournament_set"):
+            _resolve([FALL_2026, *viewers], OVERLAP)
+        assert not [m for m in caplog.messages if "skips" in m]
+
+    def test_the_configured_floor_is_never_asked(self) -> None:
+        # The whole verdict: a floor the check dropped would come back as the same id through the fallback.
+        chosen = _resolve([{**FALL_2026, "user_permission": "viewer"}, SPRING_2027], OVERLAP)
+        assert chosen == TournamentSet((TOURNAMENT_ID, "spring-futureeval-2027"), "api", "ok")
+
+    def test_one_viewer_season_does_not_cost_the_others(self) -> None:
+        other = {**SPRING_2027, "slug": "spring-aib-2027", "start_date": "2027-01-03T00:00:00Z"}
+        viewer = {**SPRING_2027, "user_permission": "viewer"}
+        assert _resolve([*LIVE_SHAPED, viewer, other], OVERLAP).ids == (TOURNAMENT_ID, "spring-aib-2027")
 
 
 class TestWhatCountsAsABotSeason:
@@ -217,7 +264,7 @@ class TestDiscoveryFailure:
         seen: dict[str, Any] = {}
 
         def fake_get(url: str, **kwargs: Any) -> httpx.Response:
-            seen["url"], seen["headers"] = url, kwargs["headers"]
+            seen["url"], seen["headers"], seen["timeout"] = url, kwargs["headers"], kwargs["timeout"]
             return httpx.Response(200, json=[FALL_2026], request=httpx.Request("GET", url))
 
         monkeypatch.setenv("METACULUS_TOKEN", "t" * 40)
@@ -226,6 +273,8 @@ class TestDiscoveryFailure:
         assert tournament_set.fetch_tournament_rows() == [FALL_2026]
         assert seen["url"] == "https://www.metaculus.com/api/projects/tournaments/"
         assert seen["headers"] == {"Authorization": "Token " + "t" * 40}
+        # A list that never answers must not hold the run: the wall backstops a per-request timeout, never replaces it.
+        assert seen["timeout"] == TOURNAMENT_LIST_TIMEOUT_S == 20.0
 
     def test_the_real_fetch_refuses_a_non_list(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(

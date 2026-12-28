@@ -7,10 +7,11 @@ import logging
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from forecasting_tools import MetaculusApi
 
 from metaculus_bot import cli
-from metaculus_bot.cli import _check_tournament_dates, _run_forecasts, persisted_tournament_id
-from metaculus_bot.constants import TOURNAMENT_ID, TournamentExpiredError
+from metaculus_bot.cli import RunMode, _check_tournament_dates, _run_forecasts, persisted_tournament_id
+from metaculus_bot.constants import MANTIC_TOURNAMENT_ID, METACULUS_CUP_ID, TOURNAMENT_ID, TournamentExpiredError
 from metaculus_bot.research.persistence import ResearchPersistenceWriter
 from metaculus_bot.tournament_set import TournamentSet
 from tests.cli_test_helpers import _cli_main_test_mode, _forecaster_class
@@ -79,6 +80,38 @@ class TestTwoSeasons:
         with patch("metaculus_bot.cli.drain_litellm_callbacks", AsyncMock()):
             _run_forecasts(bot, "tournament", tournament_ids=(_SPRING,))
         bot.forecast_on_tournament.assert_awaited_once_with(_SPRING, return_exceptions=True)
+
+
+class TestEveryOtherModeKeepsItsOneTournament:
+    """Review of d19c2c7: the set belongs to the tournament mode alone. Any other mode, handed a set, still
+    forecasts exactly its own configured id through the framework path, and never fetches a second one."""
+
+    @pytest.mark.parametrize(
+        ("run_mode", "slug"),
+        [
+            ("mantic", MANTIC_TOURNAMENT_ID),
+            ("minibench", MetaculusApi.CURRENT_MINIBENCH_ID),
+            ("metaculus_cup", METACULUS_CUP_ID),
+            ("quarterly_cup", METACULUS_CUP_ID),
+        ],
+    )
+    def test_a_set_never_leaks_into_another_mode(self, run_mode: RunMode, slug: str) -> None:
+        bot = _bot({})
+        with patch("metaculus_bot.cli.drain_litellm_callbacks", AsyncMock()):
+            _run_forecasts(bot, run_mode, tournament_ids=(TOURNAMENT_ID, _SPRING))
+        bot.forecast_on_tournament.assert_awaited_once_with(slug, return_exceptions=True)
+        bot.metaculus_client.get_all_open_questions_from_tournament.assert_not_called()
+        bot.forecast_questions.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        ("run_mode", "slug"),
+        [("mantic", MANTIC_TOURNAMENT_ID), ("minibench", MetaculusApi.CURRENT_MINIBENCH_ID)],
+    )
+    def test_with_a_filter_only_its_own_tournament_is_fetched(self, run_mode: RunMode, slug: str) -> None:
+        bot = _bot({slug: [_question(650, 1650)]})
+        with patch("metaculus_bot.cli.drain_litellm_callbacks", AsyncMock()):
+            _run_forecasts(bot, run_mode, only_posts=frozenset({650}), tournament_ids=(TOURNAMENT_ID, _SPRING))
+        bot.metaculus_client.get_all_open_questions_from_tournament.assert_called_once_with(slug)
 
 
 class TestTheArchiveLabel:

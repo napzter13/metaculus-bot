@@ -24,6 +24,7 @@ from forecasting_tools.helpers.metaculus_client import MetaculusClient
 from metaculus_bot.constants import (
     BOT_TOURNAMENT_NAME_PATTERN,
     BOT_TOURNAMENT_SLUG_PATTERN,
+    FORECASTING_PERMISSIONS,
     METACULUS_TOURNAMENTS_PATH,
     TOURNAMENT_END_DATE,
     TOURNAMENT_ID,
@@ -111,6 +112,23 @@ def is_open_bot_season(row: dict[str, Any], now: datetime) -> bool:
     return start is not None and end is not None and start <= now < end
 
 
+def _may_forecast(row: dict[str, Any]) -> bool:
+    """The bot's token may forecast on an open season's row (``user_permission``, the caller's own role there).
+
+    A season where it is only a viewer would be researched and forecast at full cost, then refused at every
+    publish POST, so it is left out, and said so. The configured season is the floor and is never asked.
+    """
+    permission = row.get("user_permission")
+    if permission in FORECASTING_PERMISSIONS:
+        return True
+    logger.warning(
+        "Tournament set skips open bot season %s: user_permission=%s does not allow forecasting",
+        row.get("slug"),
+        permission,
+    )
+    return False
+
+
 def configured_is_open(now: datetime) -> bool:
     """``TOURNAMENT_ID`` is open through the whole UTC day ``TOURNAMENT_END_DATE`` (check_tournament_dates)."""
     last_day = datetime.strptime(TOURNAMENT_END_DATE, "%Y-%m-%d").replace(tzinfo=UTC)  # stamped UTC by replace()
@@ -126,7 +144,11 @@ def _plan(rows: list[Any], now: datetime) -> TournamentSet:
         return _configured_only(REASON_IMPLAUSIBLE)
     floor = [TOURNAMENT_ID] if configured_is_open(now) else []
     found = sorted(
-        (row for row in rows if is_open_bot_season(row, now) and row.get("slug") != TOURNAMENT_ID),
+        (
+            row
+            for row in rows
+            if is_open_bot_season(row, now) and row.get("slug") != TOURNAMENT_ID and _may_forecast(row)
+        ),
         key=lambda row: _when(row.get("start_date")) or now,
         reverse=True,  # past the cap, the newest season wins
     )
